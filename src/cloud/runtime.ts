@@ -136,6 +136,7 @@ export async function startCloudGateway(): Promise<void> {
   restoreLegacyOperations(engine);
   const commands = new CloudCommands(store, engine, call, ownerChatId, process.env.OWNER_USER_ID, syncChatId, syncInput as "all" | "commands");
   applyTelegramFeatures(store);
+  commands.naturalLanguage = process.env.TELEGRAM_NATURAL_LANGUAGE?.trim().toLowerCase() !== "off";
   // The command menu comes from the same registry as /help. A refusal leaves the previous menu in place.
   if (process.env.TELEGRAM_COMMAND_MENU?.trim().toLowerCase() !== "off") {
     await rawCall("setMyCommands", { commands: menuCommands() }).catch(() => store.set("command-menu-error", Date.now()));
@@ -145,6 +146,11 @@ export async function startCloudGateway(): Promise<void> {
   store.set("cloud-sync-enabled", !!sync);
   const delivery = new TelegramDelivery(store, call);
   const router = new CloudRouter(engine, process.env.TELEGRAM_CLOUD_ROUTER_PROJECT_ID);
+  // A routed message the router judges to be about the owner's work is answered by Mission Control, which asks before
+  // changing anything. TELEGRAM_NATURAL_LANGUAGE=off turns plain-language requests off entirely.
+  if (process.env.TELEGRAM_NATURAL_LANGUAGE?.trim().toLowerCase() !== "off") {
+    router.manage = (intent, ctx) => commands.mission.intent(intent, { ...ctx, via: "intent" });
+  }
   const poller = new CloudPoller(engine);
   const dispatchers = {
     updates: new QueueDispatcher(store, ["update"], row => commands.handle(row)),

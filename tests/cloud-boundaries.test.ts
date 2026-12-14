@@ -489,3 +489,46 @@ test("the router's decline names the files it did not keep", () => fixture(async
   assert.match(JSON.parse(f.store.row("route-legacy-file:unclear:0")!.payload).payload.text,
     /The attached file was not kept: send it again with a target/);
 }));
+
+test("a routed message about the owner's work is answered by Mission Control, never proposed as a task", () => fixture(async f => {
+  const handled: Array<[unknown, string | undefined]> = [];
+  f.router.manage = async (intent, ctx) => { handled.push([intent, ctx.target?.id]); return true; };
+  f.store.enqueue("route", "router", {text: "which of my agents are still busy?", chatId: "42", statusId: "status-card"}, "route-manage");
+  const row = f.store.row("route-manage")!;
+  await f.router.route(row);
+  assert.match(f.sends[0].message, /\{"action":"manage","request":"\.\.\."\}/, "the classifier may say the message is about the owner's work");
+  f.messages.push({type: "assistant", content: "```json\n{\"action\":\"manage\",\"request\":\"running\"}\n```\n"});
+  await f.router.route(row);
+  assert.deepEqual(handled, [[{kind: "home", filter: "r"}, undefined]]);
+  assert.equal(f.store.row("route-manage:confirm:0"), undefined, "nothing is proposed as work");
+  assert.equal(JSON.parse(f.store.row("route-manage:managed")!.payload).payload.text, "Understood as a request about your work. Nothing was sent to an agent.");
+  assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE kind='cloud'").get() as any).n, 0);
+}));
+
+test("a routed request about one workspace names one this chat follows, or is declined", () => fixture(async f => {
+  const handled: Array<[unknown, string | undefined]> = [];
+  f.router.manage = async (intent, ctx) => { handled.push([intent, ctx.target?.id]); return true; };
+  for (const [id, answer] of [["route-scoped", {action: "manage", request: "stop", workspaceId: f.ws.id}],
+    ["route-stranger", {action: "manage", request: "preview", workspaceId: "someone-elses"}],
+    ["route-unnamed", {action: "manage", request: "cancel"}]] as const) {
+    f.store.enqueue("route", "router", {text: "stop the login work", chatId: "42"}, id);
+    const row = f.store.row(id)!;
+    await f.router.route(row);
+    f.messages.push({type: "assistant", content: JSON.stringify(answer)});
+    await f.router.route(row);
+    f.messages.length = 0;
+    f.sends.length = 0;
+  }
+  assert.deepEqual(handled, [[{kind: "stop"}, f.ws.id]], "only the request naming a followed workspace reaches Mission Control");
+  for (const id of ["route-stranger", "route-unnamed"]) assert.match(JSON.parse(f.store.row(`${id}:unclear:0`)!.payload).payload.text, /^I can't tell which project or workspace/);
+}));
+
+test("without Mission Control, a routed request about the owner's work is declined like an unclear one", () => fixture(async f => {
+  f.store.enqueue("route", "router", {text: "what's going on", chatId: "42"}, "route-alone");
+  const row = f.store.row("route-alone")!;
+  await f.router.route(row);
+  f.messages.push({type: "assistant", content: JSON.stringify({action: "manage", request: "inbox"})});
+  await f.router.route(row);
+  assert.ok(f.store.row("route-alone:unclear:0"));
+  assert.equal(f.store.row("route-alone:confirm:0"), undefined);
+}));

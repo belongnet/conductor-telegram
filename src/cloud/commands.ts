@@ -6,7 +6,7 @@ import type { GatewayStore, QueueRow } from "./store.js";
 import { CloudEngine, type CloudAction, type Provider } from "./engine.js";
 import { GitHubError, githubSlug } from "./catalog.js";
 import { gatewayHealth } from "./bridge.js";
-import { enqueueTelegram, enqueueText, telegramFailure, telegramFeatureAvailable, TerminalError, type TelegramCall } from "./telegram.js";
+import { enqueueStatus, enqueueTelegram, enqueueText, telegramFailure, telegramFeatureAvailable, TerminalError, type TelegramCall } from "./telegram.js";
 import { createWorkspace, getWorkspace, getWorkspaceByThreadId, getWorkspaceMessageTarget, getRetiredWorkspace, getAllWorkspacesForChat,
   getRepoTopicByThreadId, updateWorkspaceThreadId, getDecision, answerDecision, getPendingDecisionsForChat, linkTelegramMessage } from "../store/queries.js";
 import { transcribeVoiceMessage } from "../bot/ai-router.js";
@@ -19,6 +19,7 @@ import type { LaneStateStore } from "../lanes/state-store.js";
 import { approvalMessageFrom, isRelayed, isWithheldApprovalMessage, laneApprovals, takeWithheldApprovalText, type ApprovalChat } from "../bot/lane-approvals.js";
 import { MissionControl, type MissionContext, type Wizard } from "./mission.js";
 import { helpText } from "./registry.js";
+import { detectIntent } from "./intents.js";
 import { providerLabel } from "./models.js";
 
 /** Telegram stamps `date` in seconds; one pasted list lands inside this window. */
@@ -124,6 +125,8 @@ export class CloudCommands {
 
   /** Dashboard, cards, buttons and guided launches. */
   readonly mission: MissionControl;
+  /** Plain-language requests about the owner's work ("what's waiting for me?"). The runtime can switch them off. */
+  naturalLanguage = true;
 
   constructor(readonly store: GatewayStore, readonly engine: CloudEngine, readonly telegram: TelegramCall,
     readonly ownerChatId: string, readonly ownerUserId?: string, readonly syncChatId?: string,
@@ -472,6 +475,13 @@ export class CloudCommands {
       if (!launchProject) { reply("That project is no longer in Conductor, so nothing was started. Send /new to choose another."); return; }
       target = undefined; sessionId = undefined;
     }
+    // Words about the owner's work rather than for an agent ("what's waiting for me?", "stop this agent, not the
+    // others") are answered by Mission Control. Only a whole short message counts, never one with files; /send and
+    // every other command skip this, and anything not recognized is handled exactly as before.
+    if (this.naturalLanguage && !command && !wizard && !media && prompt) {
+      const intent = detectIntent(prompt);
+      if (intent && await this.mission.intent(intent, mission({ target, sessionId: sessionId ?? undefined }))) return;
+    }
     if (["run", "cloud"].includes(command ?? "")) {
       const projectInput = args.match(/^\S+/)?.[0];
       prompt = projectInput ? args.slice(projectInput.length).trimStart() : "";
@@ -819,6 +829,25 @@ export class CloudCommands {
         this.store.set(key, transcript);
       }
       transcripts.push(transcript);
+    }
+    // A voice note that is a request about the owner's work is answered like the same words typed. Only a note with
+    // nothing else in it counts: a caption or a file makes it work for an agent.
+    const spoken = transcripts.join(" ").trim();
+    const intent = this.naturalLanguage && spoken && !job.text?.trim() && !(job.action?.prompt ?? "").trim() && !fileIds.length && !job.decisionId &&
+      (!job.action || job.action.type === "send") ? detectIntent(spoken) : undefined;
+    if (intent) {
+      const target = job.action ? getWorkspace(job.action.trackedId) : undefined;
+      const ctx: MissionContext = { chatId: job.chatId, threadId: job.threadId ?? undefined, rowId: row.id, via: "intent", target,
+        sessionId: job.action?.sessionId, telegramMessageId: job.action?.telegramMessageId };
+      if (await this.mission.intent(intent, ctx)) {
+        this.store.db.transaction(() => {
+          // The turn reserved for this note will not run: nothing is sent to an agent.
+          if (job.action) this.store.finish(`${row.id.replace(/:media$/, "")}:action`, { suppressed: "Handled as a Mission Control request" });
+          const statusId = job.statusId ?? (job.action ? job.action.statusId : undefined);
+          if (statusId) enqueueStatus(this.store, `${row.id}:heard`, { anchorId: statusId, chatId: job.chatId, text: `Heard: “${spoken.slice(0, 200)}”` });
+        })();
+        return;
+      }
     }
     if (!job.action) {
       const text = [job.text, ...transcripts].filter(Boolean).join("\n\n");

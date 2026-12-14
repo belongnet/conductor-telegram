@@ -10,6 +10,7 @@ import { enqueueStatus, enqueueTelegram, enqueueText, telegramFeatureAvailable, 
 import { activitySince, recordActivity, type ActivityEntry } from "./activity.js";
 import { providerLabel, sameProvider, supportedAgent } from "./models.js";
 import { adoptWorkspace } from "./sync.js";
+import type { Intent } from "./intents.js";
 import { threadLabel } from "./names.js";
 import { nativeSessionProvider } from "./messages.js";
 import { repositoryRemoteIdentity } from "../lanes/repository-identity.js";
@@ -238,6 +239,44 @@ export class MissionControl {
     return true;
   }
 
+  /**
+   * A request in the owner's own words: typed, spoken, or recognized by Conductor's router. Views open at once; any
+   * change asks first, because words are not a command. `false` when the request is about a workspace and none is
+   * targeted, or names a section that does not exist: the message is then ordinary work, handled as before.
+   */
+  async intent(intent: Intent, ctx: MissionContext): Promise<boolean> {
+    const live = ctx.target ? this.workspace(ctx.target.id) : undefined;
+    const ws = live && this.store.binding(live.id) ? live : undefined;
+    let action: MissionAction | undefined;
+    switch (intent.kind) {
+      case "inbox": action = { k: "inbox" }; break;
+      case "home": action = { k: "home", f: intent.filter }; break;
+      case "activity": action = { k: "activity", h: intent.hours }; break;
+      case "workspaces": action = { k: "workspaces", f: intent.filter }; break;
+      case "models": action = { k: "models" }; break;
+      case "new": action = ws ? { k: "new", w: ws.id, ag: intent.agent } : { k: "new", ag: intent.agent }; break;
+      case "threads": action = ws ? { k: "threads", w: ws.id } : { k: "home", f: "r" }; break;
+      case "status": if (ws) action = { k: "card", w: ws.id }; break;
+      case "preview": if (ws) action = { k: "preview", w: ws.id }; break;
+      case "latest": if (ws) action = { k: "latest", w: ws.id }; break;
+      case "cancel": if (ws) action = { k: "life", w: ws.id, op: "cancel", s: ctx.sessionId }; break;
+      case "stop": case "sleep": case "archive": if (ws) action = { k: "life", w: ws.id, op: intent.kind }; break;
+      case "move": {
+        if (!ws) break;
+        // "Move this into Backend" is a section move only where Backend is a section; "move this into utils.ts" is work.
+        if (!intent.explicit) {
+          const sections = await this.engine.reads.sections().catch(() => []);
+          if (!sections.some((section) => section.name.trim().toLowerCase() === intent.section.toLowerCase())) break;
+        }
+        action = { k: "move", w: ws.id, name: intent.section.slice(0, 60) };
+        break;
+      }
+    }
+    if (!action) return false;
+    await this.run(action, { ...ctx, via: "intent", cardId: undefined });
+    return true;
+  }
+
   /** Runs one typed action. Every surface ends here. */
   async run(action: MissionAction, ctx: MissionContext): Promise<void> {
     switch (action.k) {
@@ -343,9 +382,9 @@ export class MissionControl {
     }
     const surface = { cardId: `${ctx.rowId}:home`, inPlace: false };
     const card = this.homeCard(ctx, surface, snapshot, action.f);
-    // In a private chat the dashboard is a live widget. Everywhere else, and wherever Telegram cannot draw one, it is
-    // the same dashboard as a card.
-    if (isPrivate(ctx.chatId) && !action.card && this.store.get<boolean>("telegram-widgets") && telegramFeatureAvailable(this.store, "widget")) {
+    // In a private chat the dashboard is a live widget. Everywhere else, wherever Telegram cannot draw one, and for a
+    // filtered view, which the widget's counters do on their own, it is the same dashboard as a card.
+    if (isPrivate(ctx.chatId) && !action.card && !action.f && this.store.get<boolean>("telegram-widgets") && telegramFeatureAvailable(this.store, "widget")) {
       const fallback = cardJob(this.store, ctx.chatId, card, { threadId: ctx.threadId, silent: true });
       enqueueTelegram(this.store, surface.cardId, { method: "sendWidget", feature: "widget", fallback,
         payload: { chat_id: ctx.chatId, html: MISSION_WIDGET_HTML, chat_data: encodeWidgetState(widgetState(snapshot)), allow_queries: true,
@@ -441,6 +480,12 @@ export class MissionControl {
     const failures = entries.filter((entry) => entry.kind === "failed" && entry.detail).slice(0, 5)
       .map((entry) => `${visible.get(entry.workspaceId)?.name ?? "workspace"}: ${clipText(entry.detail, 160)}`);
     doc.details("Failures", failures);
+    // What each workspace last said in the window: the summary in the agents' own words.
+    const replies = [...byWorkspace.keys()].map((id) => ({ ws: visible.get(id)!, reply: this.store.get<{ at: number; text: string }>(`latest-reply:${id}`) }))
+      .filter(({ reply }) => reply && reply.at >= now - hours * 3600_000 && telegramReplyText(reply.text))
+      .sort((a, b) => b.reply!.at - a.reply!.at).slice(0, 6)
+      .map(({ ws, reply }) => `${ws.conductorWorkspaceName ?? ws.name}: ${clipText(telegramReplyText(reply!.text), 180)}`);
+    doc.details("Latest replies", replies);
     const b = (text: string, action: MissionAction) => this.button(ctx, surface.cardId, text, action);
     this.draw(ctx, surface, doc.card([
       [b(`${hours === 6 ? "● " : ""}6h`, { k: "activity", h: 6 }), b(`${hours === 24 ? "● " : ""}24h`, { k: "activity", h: 24 }), b(`${hours === 168 ? "● " : ""}7d`, { k: "activity", h: 168 })],
@@ -817,7 +862,14 @@ export class MissionControl {
     if (action.op === "restore" && !ws.archivedAt) { this.say(ctx, `${name} is not archived.`); return; }
     if (action.op !== "restore" && ws.archivedAt) { this.say(ctx, `${name} is archived. Restore it first.`); return; }
     if (DISRUPTIVE.has(action.op) && !action.go) {
-      if (action.op === "cancel" && !action.s) {
+      if (action.op === "cancel" && action.s) {
+        // A named thread: the reply was to its message. Its own name goes in the question.
+        const thread = (await this.threadStates(binding.workspaceId)).find((entry) => entry.id === action.s);
+        if (thread && !thread.working) { this.say(ctx, `Nothing is running in ${thread.label}. Nothing was canceled.`); return; }
+        this.confirm(ctx, { k: "life", ...action, go: true }, `Cancel the current turn of ${thread?.label ?? "this thread"} in ${name}? Other agents keep running.`);
+        return;
+      }
+      if (action.op === "cancel") {
         // Which agent: one cancel names one thread, and the others keep running.
         const threads = await this.threadStates(binding.workspaceId);
         const working = threads.filter((thread) => thread.working);

@@ -7,7 +7,7 @@ import vm from "node:vm";
 import { deflateSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { getDb, closeDb } from "../src/store/db.js";
-import { createWorkspace, getDecision, getWorkspace } from "../src/store/queries.js";
+import { createWorkspace, getDecision, getWorkspace, linkTelegramMessage } from "../src/store/queries.js";
 import { GatewayStore } from "../src/cloud/store.js";
 import { FileBridge } from "../src/cloud/bridge.js";
 import { CloudEngine } from "../src/cloud/engine.js";
@@ -20,6 +20,7 @@ import { parseHours } from "../src/cloud/mission.js";
 import { recordActivity } from "../src/cloud/activity.js";
 import { COMMANDS, helpText, menuCommands } from "../src/cloud/registry.js";
 import { applyTelegramFeatures } from "../src/cloud/runtime.js";
+import { detectIntent, normalizeRequest } from "../src/cloud/intents.js";
 
 const OWNER = 9;
 const GROUP = "-1001234";
@@ -57,6 +58,7 @@ function createFixture(options: Options) {
     const failure = failures.get(method);
     if (failure) throw failure;
     if (method === "createForumTopic") return { message_thread_id: ++topicId };
+    if (method === "getFile") return { file_path: `voice/${payload.file_id}`, file_size: 10 };
     if (/^send/.test(method)) return { message_id: ++messageId };
     return true;
   };
@@ -889,3 +891,155 @@ test("rich replies and progress drafts are used where enabled, and fall back to 
   assert.equal(f.store.row("progress-2:draft"), undefined);
   assert.equal(f.job("progress-2:0").method, "sendMessage");
 }, { chat: String(OWNER), owner: undefined }));
+
+// ── Plain language ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+test("the plan's phrases are recognized as requests about the owner's work", () => {
+  assert.deepEqual(detectIntent("What's waiting for me?"), { kind: "inbox" });
+  assert.deepEqual(detectIntent("Show me everything running"), { kind: "home", filter: "r" });
+  assert.deepEqual(detectIntent("Start a new Codex agent here"), { kind: "new", agent: "codex" });
+  assert.deepEqual(detectIntent("Show me the preview"), { kind: "preview" });
+  assert.deepEqual(detectIntent("What happened overnight?"), { kind: "activity", hours: 12 });
+  assert.deepEqual(detectIntent("Move this into Backend"), { kind: "move", section: "Backend", explicit: false });
+  assert.deepEqual(detectIntent("Stop this agent, not the others"), { kind: "cancel" });
+  // The way people actually type and speak them.
+  assert.deepEqual(detectIntent("hey, what’s waiting for me?? 🙏"), { kind: "inbox" });
+  assert.deepEqual(detectIntent("@conductor_test_bot what is pending"), { kind: "inbox" });
+  assert.deepEqual(detectIntent("Can you show me the preview please."), { kind: "preview" });
+  assert.deepEqual(detectIntent("What happened in the last 6 hours?"), { kind: "activity", hours: 6 });
+  assert.deepEqual(detectIntent("what did I miss this week"), { kind: "activity", hours: 168 });
+  assert.deepEqual(detectIntent("Put this into the Frontend Team section"), { kind: "move", section: "Frontend Team", explicit: true });
+  assert.deepEqual(detectIntent("stop everything"), { kind: "stop" });
+  assert.deepEqual(detectIntent("spin up another claude agent"), { kind: "new", agent: "claude" });
+  assert.equal(normalizeRequest("  OK so,   Show me the PREVIEW!!  "), "show me the preview");
+});
+
+test("ordinary work is never mistaken for a request about it", () => {
+  for (const text of [
+    "Fix the failing login test",
+    "Show me the preview of the new pricing page in the README",
+    "Move this function into utils.ts and update the imports",
+    "Stop using the deprecated API in the billing module",
+    "What's waiting for the database lock in the migration script?",
+    "Add a new agent configuration section to the docs",
+    "cancel that, use Postgres instead",
+    "stop",
+    "status",
+    "Continue",
+    "What happened to the tests? They were passing yesterday",
+    "show me everything running in the docker compose file and explain each service",
+    "What's waiting for me?\nAlso fix the header",
+    "x".repeat(200),
+  ]) assert.equal(detectIntent(text), undefined, text);
+});
+
+test("a typed request is answered by Mission Control and never reaches an agent", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  question(f, ws, "Ship it?", ["Yes", "No"]);
+  const sends = () => f.mutations.filter(([m]) => m === "sendMessage").length;
+  const before = sends();
+  const inbox = await f.say("What's waiting for me?");
+  assert.match(text(f.job(`update:${inbox}:card`)), /Ship it\?/);
+  assert.equal(f.store.row(`update:${inbox}:route`), undefined, "not routed");
+  const running = await f.say("Show me everything running");
+  assert.equal(f.store.get<any>(`home:${GROUP}`).anchorId, `update:${running}:home`);
+  assert.equal(f.store.get<any>(`home:${GROUP}`).filter, "r");
+  const overnight = await f.say("What happened overnight?", { message_thread_id: thread });
+  assert.match(text(f.job(`update:${overnight}:card`)), /last 12 hours/);
+  const preview = await f.say("Show me the preview", { message_thread_id: thread });
+  assert.match(text(f.job(`update:${preview}:card`)), /^Preview · Fix login/);
+  const agent = await f.say("Start a new Codex agent here", { message_thread_id: thread });
+  const picker = f.job(`update:${agent}:card`);
+  assert.match(text(picker), /^New agent · Fix login/);
+  assert.ok(f.buttons(picker).every((b) => !/claude|cursor/.test(b.text)));
+  assert.equal(sends(), before, "nothing was sent to Conductor");
+  assert.equal(f.store.db.prepare("SELECT 1 FROM gateway_queue WHERE kind='cloud' AND state='pending'").get(), undefined);
+  // Ordinary words in the same topic still go to the agent, and /send never asks what they mean.
+  const work = await f.say("Fix the failing login test", { message_thread_id: thread });
+  assert.equal(JSON.parse(f.store.row(`update:${work}:action`)!.payload).type, "send");
+  const sent = await f.say("/send what's waiting for me?", { message_thread_id: thread });
+  assert.equal(JSON.parse(f.store.row(`update:${sent}:action`)!.payload).prompt, "what's waiting for me?");
+  assert.equal(sends(), before + 2);
+}));
+
+test("an inferred change asks first: a section move, and cancelling the one agent a reply points at", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  const move = await f.say("Move this into Backend", { message_thread_id: thread });
+  const confirm = f.job(`update:${move}:confirm`);
+  assert.equal(text(confirm), "Move Fix login into Backend?");
+  assert.ok(!f.mutations.some(([m]) => m === "setWorkspaceSection"), "nothing moves before the confirmation");
+  await f.deliver();
+  await f.press(`update:${move}:confirm`, f.button(confirm, /^Move$/));
+  assert.deepEqual(f.mutations.find(([m]) => m === "setWorkspaceSection"), ["setWorkspaceSection", "w1", "sec-backend"]);
+  // "Move this into utils.ts" names no section: it is work for the agent.
+  const code = await f.say("Move this into utils.ts", { message_thread_id: thread });
+  assert.equal(JSON.parse(f.store.row(`update:${code}:action`)!.payload).prompt, "Move this into utils.ts");
+  // A reply to one agent's message points at that agent.
+  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
+  f.status.set("s1", "working");
+  f.status.set("s2", "working");
+  linkTelegramMessage(GROUP, "4000", ws, "s2");
+  const stop = await f.say("Stop this agent, not the others", { message_thread_id: thread, reply_to_message: { message_id: 4000 } });
+  const cancel = f.job(`update:${stop}:confirm`);
+  assert.match(text(cancel), /^Cancel the current turn of Docs .* in Fix login\? Other agents keep running\.$/);
+  assert.ok(!f.mutations.some(([m]) => m === "cancelSession"));
+  await f.deliver();
+  await f.press(`update:${stop}:confirm`, f.button(cancel, /^Cancel turn$/));
+  assert.deepEqual(f.mutations.filter(([m]) => m === "cancelSession"), [["cancelSession", "s2"]]);
+  assert.equal(f.status.get("s1"), "working");
+}));
+
+test("a request about a workspace, made where there is none, is handled as before", () => fixture(async (f) => {
+  await f.launch();
+  const general = await f.say("Show me the preview");
+  assert.equal(f.store.row(`update:${general}:card`), undefined);
+  assert.ok(f.store.row(`update:${general}:route`), "routed, where Conductor's router can tell which workspace it means");
+}));
+
+test("a voice note is a request when its words are one, in a topic or in General", async () => {
+  const previousToken = process.env.BOT_TOKEN;
+  const previousFetch = globalThis.fetch;
+  process.env.BOT_TOKEN = "test-only-placeholder";
+  globalThis.fetch = (async () => new Response(Buffer.from("ogg"))) as typeof fetch;
+  try {
+    await fixture(async (f) => {
+      const ws = await f.launch();
+      const thread = f.topic(ws);
+      let heard = "Show me the preview.";
+      f.commands.transcribe = async () => heard;
+      const sends = f.mutations.filter(([m]) => m === "sendMessage").length;
+      const voice = (extra: Record<string, unknown> = {}) => f.say("", { voice: { file_id: `voice-${f.nextUpdate()}` }, text: undefined, ...extra });
+      const inTopic = await voice({ message_thread_id: thread });
+      await processQueue(f.store, ["media"], (row) => f.commands.media(row));
+      await f.work();
+      assert.match(text(f.job(`update:${inTopic}:media:card`)), /^Preview · Fix login/);
+      assert.deepEqual(JSON.parse(f.store.row(`update:${inTopic}:action`)!.result!), { suppressed: "Handled as a Mission Control request" });
+      assert.equal(text(f.job(`update:${inTopic}:media:heard`)), "Heard: “Show me the preview.”");
+      heard = "What's waiting for me?";
+      const general = await voice();
+      await processQueue(f.store, ["media"], (row) => f.commands.media(row));
+      assert.match(text(f.job(`update:${general}:media:card`)), /^Inbox/);
+      assert.equal(f.store.row(`update:${general}:media:route`), undefined);
+      // Anything else spoken is work, as before.
+      heard = "Please fix the flaky upload test";
+      const work = await voice({ message_thread_id: thread });
+      await processQueue(f.store, ["media"], (row) => f.commands.media(row));
+      await f.work();
+      assert.equal(JSON.parse(f.store.row(`update:${work}:action`)!.payload).prompt, "Please fix the flaky upload test");
+      assert.equal(f.mutations.filter(([m]) => m === "sendMessage").length, sends + 1);
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousToken === undefined) delete process.env.BOT_TOKEN; else process.env.BOT_TOKEN = previousToken;
+  }
+});
+
+test("with plain-language requests switched off, the same words are routed as before", () => fixture(async (f) => {
+  f.commands.naturalLanguage = false;
+  await f.launch();
+  const update = await f.say("What's waiting for me?");
+  assert.equal(f.store.row(`update:${update}:card`), undefined);
+  assert.ok(f.store.row(`update:${update}:route`));
+}));
