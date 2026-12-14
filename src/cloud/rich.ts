@@ -86,8 +86,9 @@ export function enqueueCard(store: GatewayStore, id: string, chatId: string, car
  * latest state. The edit lands in the card's own lane, after the card itself.
  */
 export function enqueueCardEdit(store: GatewayStore, id: string, anchorId: string, chatId: string, card: Card,
-  options: { priority?: number; workspaceId?: string; about?: string } = {}): void {
+  options: { priority?: number; workspaceId?: string; about?: string; live?: boolean } = {}): void {
   const html: TelegramJob = { method: "editMessageText", statusOf: anchorId, workspaceId: options.workspaceId, about: options.about,
+    ...(options.live ? { live: true } : {}),
     payload: { chat_id: chatId, text: cardHtml(card), parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...markup(card.keyboard) } };
   const rich = anchorMethod(store, anchorId) === "sendRichMessage" && telegramFeatureAvailable(store, "rich");
   enqueueAnchored(store, id, anchorId, rich ? { ...html, feature: "rich", fallback: html,

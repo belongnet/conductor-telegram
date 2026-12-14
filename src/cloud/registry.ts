@@ -15,7 +15,7 @@ export interface CommandSpec {
 }
 
 export const COMMANDS: CommandSpec[] = [
-  { command: "home", description: "Mission Control: everything running and waiting", group: "Mission Control", menu: true },
+  { command: "home", description: "Mission Control: everything running and waiting", group: "Mission Control", menu: true, aliases: ["dashboard"] },
   { command: "new", description: "Start a task: pick a project and model, then send it", usage: "/new [project]", group: "Mission Control", menu: true },
   { command: "inbox", description: "Questions, failures and blocked work waiting for you", group: "Mission Control", menu: true },
   { command: "workspaces", description: "Find, link and restore workspaces", usage: "/workspaces [archived|conductor|search]", group: "Mission Control", menu: true },
@@ -47,6 +47,8 @@ export const COMMANDS: CommandSpec[] = [
   { command: "link", description: "Show or change which project a repo topic routes to", usage: "/link [project]", group: "Setup and health" },
   { command: "sync", description: "Refresh cloud workspace topics", group: "Setup and health" },
   { command: "prs", description: "Pull request status", group: "Setup and health" },
+  { command: "fleet", description: "Cloud activity across the organization", usage: "/fleet [hours]", group: "Setup and health" },
+  { command: "lanes", description: "Durable lane status and audited controls", usage: "/lanes [control]", group: "Setup and health" },
   { command: "ping", description: "Gateway health", group: "Setup and health", menu: true },
   { command: "setup", description: "Setup help; /setup topics turns on workspace topics in this private chat", usage: "/setup [topics]", group: "Setup and health" },
   { command: "help", description: "Every command", group: "Setup and health", menu: true },

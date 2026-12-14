@@ -138,9 +138,11 @@ export async function startCloudGateway(): Promise<void> {
   applyTelegramFeatures(store);
   commands.naturalLanguage = process.env.TELEGRAM_NATURAL_LANGUAGE?.trim().toLowerCase() !== "off";
   // The command menu comes from the same registry as /help. A refusal leaves the previous menu in place.
+  // Each start records what happened to the menu, for /ping.
   if (process.env.TELEGRAM_COMMAND_MENU?.trim().toLowerCase() !== "off") {
-    await rawCall("setMyCommands", { commands: menuCommands() }).catch(() => store.set("command-menu-error", Date.now()));
-  }
+    await rawCall("setMyCommands", { commands: menuCommands() })
+      .then(() => store.set("command-menu", { state: "set", at: Date.now() }), () => store.set("command-menu", { state: "refused", at: Date.now() }));
+  } else store.set("command-menu", { state: "off", at: Date.now() });
   const sync = syncChatId ? new CloudWorkspaceSync(engine, syncChatId) : undefined;
   store.set("cloud-sync-input", syncInput);
   store.set("cloud-sync-enabled", !!sync);

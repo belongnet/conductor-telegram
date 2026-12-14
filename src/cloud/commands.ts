@@ -295,7 +295,11 @@ export class CloudCommands {
       const health = gatewayHealth(this.store);
       // What the gateway can use right now: Conductor's hosted MCP server, and the newer Telegram features.
       const features = Object.fromEntries((["rich", "widget", "draft"] as const).map(feature => [feature, telegramFeatureAvailable(this.store, feature)]));
-      enqueueText(this.store, `${row.id}:reply`, chatId, `Gateway online · ${health.ready ? "ready" : "recovering"}\n${JSON.stringify({ ...health.checks, conductorMcp: this.engine.reads.status(), telegram: features })}${this.githubNote()}`, {threadId, priority: 0, silent: true});
+      // Mission Control's own state: whether plain words are read, and the last thing that went wrong in it.
+      const widgetError = this.store.get<{ at: number; message: string }>("mission-widget-error");
+      const missionControl = { naturalLanguage: this.naturalLanguage, commandMenu: this.store.get<{ state: string }>("command-menu")?.state ?? "not set",
+        ...(widgetError ? { lastWidgetError: { at: new Date(widgetError.at).toISOString(), message: widgetError.message } } : {}) };
+      enqueueText(this.store, `${row.id}:reply`, chatId, `Gateway online · ${health.ready ? "ready" : "recovering"}\n${JSON.stringify({ ...health.checks, conductorMcp: this.engine.reads.status(), telegram: features, missionControl })}${this.githubNote()}`, {threadId, priority: 0, silent: true});
       return;
     }
     if (command === "sync") {

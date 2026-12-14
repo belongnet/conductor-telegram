@@ -14,6 +14,7 @@ import { CloudEngine } from "../src/cloud/engine.js";
 import { CloudGitHub } from "../src/cloud/catalog.js";
 import { enqueueProgress, enqueueText, processQueue, TelegramDelivery, type TelegramCall, type TelegramJob } from "../src/cloud/telegram.js";
 import { ConductorApiError, type ConductorApiClient } from "../src/integrations/conductor-api.js";
+import { ConductorMcpError, type ConductorMcpClient } from "../src/integrations/conductor-mcp.js";
 import { CloudCommands } from "../src/cloud/commands.js";
 import { MISSION_WIDGET_HTML, encodeWidgetState } from "../src/cloud/mission-widget.js";
 import { parseHours } from "../src/cloud/mission.js";
@@ -51,11 +52,13 @@ function createFixture(options: Options) {
   const bridge = new FileBridge(store, "http://127.0.0.1", path.join(dir, "files"));
   const calls: Array<{ method: string; payload: any }> = [];
   const failures = new Map<string, unknown>();
+  /** A refusal decided per call, for features Telegram refuses only in some forms. */
+  let reject: ((method: string, payload: any) => unknown) | undefined;
   let messageId = 1000;
   let topicId = 70;
   const telegram: TelegramCall = async (method, payload) => {
     calls.push({ method, payload });
-    const failure = failures.get(method);
+    const failure = failures.get(method) ?? reject?.(method, payload);
     if (failure) throw failure;
     if (method === "createForumTopic") return { message_thread_id: ++topicId };
     if (method === "getFile") return { file_path: `voice/${payload.file_id}`, file_size: 10 };
@@ -133,14 +136,22 @@ function createFixture(options: Options) {
       if (sectionId) sections.find((s) => s.id === sectionId)?.workspaceIds.push(id);
     },
     listFavoriteModels: async () => [],
+    runSql: async () => ({ columns: [], rows: [] }),
     createAttachment: async () => { throw new ConductorApiError("Not found", 404); },
   };
-  const engine = new CloudEngine(store, api as unknown as ConductorApiClient, bridge, new CloudGitHub("test"), undefined, true);
-  engine.github.access = async () => ({ readable: true, status: 200 });
+  const boot = () => {
+    const engine = new CloudEngine(store, api as unknown as ConductorApiClient, bridge, new CloudGitHub("test"), undefined, true);
+    engine.github.access = async () => ({ readable: true, status: 200 });
+    return { engine, commands: new CloudCommands(store, engine, telegram, chat, owner), delivery: new TelegramDelivery(store, telegram) };
+  };
   store.set("conductor-user-id", "owner");
   store.set("telegram-bot-username", "conductor_test_bot");
-  const commands = new CloudCommands(store, engine, telegram, chat, owner);
-  const delivery = new TelegramDelivery(store, telegram);
+  let { engine, commands, delivery } = boot();
+  /** A gateway restart: everything in memory is new, and only what SQLite holds carries over. */
+  const restart = () => {
+    store.db.prepare("UPDATE gateway_queue SET state='pending' WHERE state='running'").run();
+    ({ engine, commands, delivery } = boot());
+  };
   let update = 0;
   const nextUpdate = () => ++update;
 
@@ -232,8 +243,10 @@ function createFixture(options: Options) {
     return thread;
   };
 
-  return { dir, store, chat, bridge, api, engine, commands, delivery, calls, failures, sessions, status, messages, mutations, sections, remoteWorkspaces,
-    nextUpdate, deliver, work, say, job, buttons, button, press, toast, latest, launch, topic, preview: () => preview };
+  return { dir, store, chat, bridge, api, calls, failures, sessions, status, messages, mutations, sections, remoteWorkspaces,
+    get engine() { return engine; }, get commands() { return commands; }, get delivery() { return delivery; },
+    set reject(fn: ((method: string, payload: any) => unknown) | undefined) { reject = fn; },
+    restart, nextUpdate, deliver, work, say, job, buttons, button, press, toast, latest, launch, topic, preview: () => preview };
 }
 
 function question(f: Fixture, trackedId: string, text: string, options?: string[]): number {
@@ -1042,4 +1055,133 @@ test("with plain-language requests switched off, the same words are routed as be
   const update = await f.say("What's waiting for me?");
   assert.equal(f.store.row(`update:${update}:card`), undefined);
   assert.ok(f.store.row(`update:${update}:route`));
+}));
+
+// ── Hardening ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+test("a restart keeps the dashboard, a guided launch, queued messages, questions and every button", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  const decisionId = question(f, ws, "Use Postgres?", ["Yes", "No"]);
+  const home = await f.say("/home");
+  await f.deliver();
+  const homeId = `update:${home}:home`;
+  await f.press(homeId, f.button(f.job(homeId), /New task/));
+  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /^site/));
+  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /codex · gpt-6\.1-sol/));
+  // A follow-up arrives and is stored, and the gateway stops before handling it.
+  const pending = f.nextUpdate();
+  f.store.ingest([{ update_id: pending, message: { message_id: 900, chat: { id: Number(GROUP) }, from: { id: OWNER }, message_thread_id: thread, text: "Also update the changelog" } }]);
+  f.restart();
+  await f.work();
+  assert.equal(JSON.parse(f.store.row(`update:${pending}:action`)!.payload).prompt, "Also update the changelog");
+  assert.ok(f.mutations.some(([m, input]) => m === "sendMessage" && (input as any).message.includes("Also update the changelog")));
+  // The guided launch is still waiting for its task.
+  assert.ok(f.commands.mission.wizardPending(GROUP));
+  const task = await f.say("Build the pricing page");
+  assert.deepEqual(JSON.parse(f.store.row(`update:${task}:action`)!.payload).provider, { agent: "codex", model: "gpt-6.1-sol", effort: "high" });
+  // The dashboard's buttons work, and it still refreshes itself.
+  await f.press(homeId, f.button(f.job(homeId), /^← Home$|^↻$/));
+  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /^Answer · /));
+  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /^Yes$/));
+  assert.equal(getDecision(decisionId)?.answer, "Yes");
+}));
+
+test("a rate limit delays a card rather than losing it, and a press still acts when its answer is limited", () => fixture(async (f) => {
+  await f.launch();
+  f.failures.set("sendRichMessage", { response: { error_code: 429, description: "Too Many Requests: retry after 3", parameters: { retry_after: 3 } } });
+  const inbox = await f.say("/inbox");
+  const cardId = `update:${inbox}:card`;
+  await f.delivery.tick();
+  assert.equal(f.store.row(cardId)?.state, "pending");
+  assert.ok((f.store.row(cardId)?.available_at ?? 0) > Date.now() + 2000, "it waits as long as Telegram asked");
+  assert.ok((f.store.get<number>("telegram-not-before") ?? 0) > Date.now());
+  f.failures.clear();
+  await f.deliver();
+  assert.equal(f.store.row(cardId)?.state, "done");
+  assert.equal(f.calls.filter((c) => c.method === "sendRichMessage" && /Inbox/.test(c.payload.rich_message.markdown)).length, 2);
+  f.failures.set("answerCallbackQuery", { response: { error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } } });
+  await f.press(cardId, f.button(f.job(cardId), /^← Home$/));
+  assert.match(text(f.latest((j) => j.statusOf === cardId).job), /Mission Control/);
+}));
+
+test("with Conductor's MCP server down, views read from the API and /ping says so", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  const down = new Proxy({}, { get: (_target, name) => name === "then" ? undefined : async () => { throw new ConductorMcpError("MCP unavailable", "unavailable"); } });
+  f.engine.useHostedMcp(down as unknown as ConductorMcpClient);
+  const sections = await f.say("/sections", { message_thread_id: thread });
+  assert.match(text(f.job(`update:${sections}:card`)), /Now in no section/);
+  const preview = await f.say("/preview", { message_thread_id: thread });
+  assert.match(text(f.job(`update:${preview}:card`)), /No preview is shared/);
+  const models = await f.say("/models");
+  assert.match(text(f.job(`update:${models}:card`)), /^Models · configured/);
+  const ping = await f.say("/ping");
+  await processQueue(f.store, ["health-update"], (row) => f.commands.handle(row));
+  const health = text(f.job(`update:${ping}:reply:0`));
+  assert.match(health, /"conductorMcp":\{"state":"degraded"/);
+  assert.match(health, /"missionControl":\{"naturalLanguage":true,"commandMenu":"not set"/);
+  // Each start records what happened to the command menu; /ping reports the latest.
+  f.store.set("command-menu", { state: "refused", at: Date.now() });
+  const again = await f.say("/ping");
+  await processQueue(f.store, ["health-update"], (row) => f.commands.handle(row));
+  assert.match(text(f.job(`update:${again}:reply:0`)), /"commandMenu":"refused"/);
+}));
+
+test("a Conductor outage during a lookup retries the press, which then finishes", () => fixture(async (f) => {
+  f.remoteWorkspaces.push({ id: "remote-1", name: "Started in the app", creatorId: "owner", repoUrl: "https://github.com/org/repo", deepLink: "conductor://remote-1", state: "ready", createdAt: "" });
+  const list = await f.say("/workspaces");
+  const cardId = `update:${list}:card`;
+  await f.deliver();
+  const listWorkspaces = f.api.listWorkspaces;
+  let outages = 1;
+  f.api.listWorkspaces = async (...args: any[]) => {
+    if (outages-- > 0) throw new ConductorApiError("Service unavailable", 503, true);
+    return listWorkspaces(...args);
+  };
+  await f.press(cardId, f.button(f.job(cardId), /In Conductor$/));
+  assert.match(text(f.latest((j) => j.statusOf === cardId).job), /Started in the app/);
+  assert.equal(outages, -1, "asked twice: once into the outage, once after it");
+}));
+
+test("a lookup shown only to the owner falls back to a message where Telegram refuses it", () => fixture(async (f) => {
+  applyTelegramFeatures(f.store, {});
+  const ws = await f.launch();
+  f.store.set(`latest-reply:${ws}`, { at: Date.now(), text: "Fixed the login redirect and added tests." });
+  const status = await f.say("/status", { message_thread_id: f.topic(ws) });
+  const cardId = `update:${status}:card`;
+  await f.deliver();
+  const latest = f.button(f.job(cardId), /^Latest reply$/);
+  const shown = await f.press(cardId, latest);
+  const ephemeral = f.calls.find((c) => c.payload.ephemeral_message_parameters);
+  assert.equal(ephemeral?.payload.ephemeral_message_parameters.callback_query_id, `cb-${shown}`);
+  assert.match(ephemeral?.payload.rich_message.markdown, /Fixed the login redirect/);
+  assert.equal(f.store.row(`update:${shown}:latest`), undefined, "nothing else is posted in the group");
+  f.reject = (_method, payload) => payload.ephemeral_message_parameters ? { response: { error_code: 400, description: "Bad Request: EPHEMERAL_NOT_ALLOWED" } } : undefined;
+  const refused = await f.press(cardId, latest);
+  assert.match(text(f.job(`update:${refused}:latest`)), /Fixed the login redirect/);
+}));
+
+test("a dashboard the owner deleted is not brought back by its live refresh", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const home = await f.say("/home");
+  await f.deliver();
+  const homeId = `update:${home}:home`;
+  f.reject = (method) => method === "editMessageText" ? { response: { error_code: 400, description: "Bad Request: message to edit not found" } } : undefined;
+  question(f, ws, "Which port?");
+  f.store.set(`home:${GROUP}`, { ...f.store.get<any>(`home:${GROUP}`), pushedAt: 0 });
+  f.commands.mission.tick();
+  const sends = f.calls.filter((c) => /^send/.test(c.method)).length;
+  await f.deliver();
+  assert.equal(f.calls.filter((c) => /^send/.test(c.method)).length, sends, "no new message replaces the deleted card");
+  assert.ok(f.store.get(`telegram-gone:${homeId}`));
+  question(f, ws, "Another?");
+  f.store.set(`home:${GROUP}`, { ...f.store.get<any>(`home:${GROUP}`), pushedAt: 0 });
+  f.commands.mission.tick();
+  assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE id LIKE 'home-live:%'").get() as { n: number }).n, 1, "and it is not refreshed again");
+  // A press on a card the owner can still see is answered as always, even where its edit fails.
+  f.reject = undefined;
+  const fresh = await f.say("/home");
+  await f.deliver();
+  assert.equal(f.store.get<any>(`home:${GROUP}`).anchorId, `update:${fresh}:home`);
 }));

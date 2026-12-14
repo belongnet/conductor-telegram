@@ -346,16 +346,16 @@ export class MissionControl {
       const record = this.store.get<HomeRecord>(`home:${chat}`);
       if (!record || record.view !== "home" || now - record.touchedAt > LIVE_FOR_MS || now - record.pushedAt < REFRESH_EVERY_MS) continue;
       const anchor = this.store.row(record.anchorId);
-      if (anchor?.state !== "done") continue;
+      if (anchor?.state !== "done" || this.store.get(`telegram-gone:${record.anchorId}`)) continue;
       const sig = signature(snapshot(), record.filter);
       if (sig === record.sig) continue;
       const id = `home-live:${record.anchorId}:${now}`;
       if (anchorMethod(this.store, record.anchorId) === "sendWidget") {
-        enqueueAnchored(this.store, id, record.anchorId, { method: "editMessageWidgetData", feature: "widget",
+        enqueueAnchored(this.store, id, record.anchorId, { method: "editMessageWidgetData", feature: "widget", live: true,
           payload: { chat_id: chat, chat_data: encodeWidgetState(widgetState(snapshot())) } }, 20);
       } else {
         const ctx: MissionContext = { chatId: chat, threadId: record.threadId, rowId: id, cardId: record.anchorId, via: "button" };
-        enqueueCardEdit(this.store, id, record.anchorId, chat, this.homeCard(ctx, { cardId: record.anchorId, inPlace: true }, snapshot(), record.filter), { priority: 20 });
+        enqueueCardEdit(this.store, id, record.anchorId, chat, this.homeCard(ctx, { cardId: record.anchorId, inPlace: true }, snapshot(), record.filter), { priority: 20, live: true });
       }
       this.store.set(`home:${chat}`, { ...record, sig, pushedAt: now });
     }
@@ -618,14 +618,14 @@ export class MissionControl {
       const record = JSON.parse(value) as { anchorId: string; view: "card" | "away"; sig: string; pushedAt: number };
       const ws = this.workspace(key.slice("control-card:".length));
       if (!ws) { this.store.clear(key); this.store.clear(`control-anchor:${record.anchorId}`); continue; }
-      if (record.view !== "card" || now - record.pushedAt < 30_000 || this.store.row(record.anchorId)?.state !== "done") continue;
+      if (record.view !== "card" || now - record.pushedAt < 30_000 || this.store.row(record.anchorId)?.state !== "done" || this.store.get(`telegram-gone:${record.anchorId}`)) continue;
       const attention = snapshot().attention.filter((entry) => entry.trackedId === ws.id);
       const sig = workspaceSignature(this.store, ws, attention);
       if (sig === record.sig) continue;
       const id = `control-live:${ws.id}:${now}`;
       const ctx: MissionContext = { chatId: ws.telegramChatId, threadId: ws.telegramThreadId ?? undefined, rowId: id, cardId: record.anchorId, via: "button" };
       enqueueCardEdit(this.store, id, record.anchorId, ws.telegramChatId, this.renderWorkspace(ctx, { cardId: record.anchorId, inPlace: true }, ws, attention, true),
-        { priority: 20, workspaceId: ws.id });
+        { priority: 20, workspaceId: ws.id, live: true });
       this.store.set(key, { ...record, sig, pushedAt: now });
     }
   }

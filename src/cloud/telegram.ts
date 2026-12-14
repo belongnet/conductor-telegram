@@ -34,7 +34,14 @@ export interface TelegramJob {
   expiresAt?: number;
   /** The rest of a fallback that takes more than one message, queued behind it when it is used. */
   followUps?: TelegramJob[];
+  /**
+   * A refresh nobody asked for, such as a live dashboard's. When its card is gone it is dropped rather than posted
+   * again as a new message, and the card is marked so nothing refreshes it again.
+   */
+  live?: boolean;
 }
+/** Telegram's word that the message an edit targets no longer exists, or can never change again. */
+const MESSAGE_GONE = /message to edit not found|message can't be edited|MESSAGE_ID_INVALID|message not found|message to be edited not found/i;
 export type TelegramFeature = "rich" | "widget" | "draft";
 /** Telegram's own word that a method does not exist here. Any other refusal is about this one message. */
 const MISSING_METHOD = /^(?:Not Found|method not found|unknown method)|METHOD_INVALID|not implemented/i;
@@ -279,7 +286,8 @@ export class TelegramDelivery {
       if (receipt?.message_id) job.payload.message_id = receipt.message_id;
       else if (anchor && ["pending", "running"].includes(anchor.state) && now - row.created_at < STATUS_ANCHOR_WAIT_MS) {
         this.store.retry(row.id, "Waiting for the acknowledgement", 1000); return;
-      } else { this.fallback(row, job, "The acknowledgement was not delivered"); return; }
+      } else if (job.live) { this.store.finish(row.id, { suppressed: "The card was never delivered" }); return; }
+      else { this.fallback(row, job, "The acknowledgement was not delivered"); return; }
     }
     try {
       if (job.workspaceId && job.payload.message_thread_id !== undefined) {
@@ -363,6 +371,14 @@ export class TelegramDelivery {
             linked,
             durableJob.sessionId,
           );
+        })();
+        return;
+      }
+      if (job.live && failure.permanent && (MESSAGE_GONE.test(failure.description) || (job.method === "editMessageText" && !job.fallback))) {
+        // Nobody asked for this refresh, so a card the owner deleted stays deleted rather than coming back as a new message.
+        this.store.db.transaction(() => {
+          this.store.finish(row.id, { suppressed: failure.description });
+          if (job.statusOf && MESSAGE_GONE.test(failure.description)) this.store.set(`telegram-gone:${job.statusOf}`, Date.now());
         })();
         return;
       }

@@ -64,6 +64,15 @@ src/
 ├── cloud/             # Cloud-only gateway (TELEGRAM_RUNTIME_MODE=cloud-only)
 │   ├── runtime.ts     # Gateway startup, lease, and worker wiring
 │   ├── commands.ts    # Commands, repo topic routing, and callbacks
+│   ├── mission.ts     # Mission Control: home, inbox, cards, guided launch, controls
+│   ├── mission-*.ts   # Dashboard snapshot, card rendering, and the private-chat widget
+│   ├── intents.ts     # Plain-language and voice requests about your work
+│   ├── interactions.ts  # Opaque, owner-bound, single-use button ids
+│   ├── registry.ts    # One command list for Telegram's menu and /help
+│   ├── rich.ts        # Rich messages, progress drafts, and their fallbacks
+│   ├── activity.ts    # Durable activity log for /activity
+│   ├── reads.ts       # Interactive lookups: hosted MCP first, API fallback
+│   ├── models.ts      # Live model catalog, favorites first
 │   ├── engine.ts      # Workspace launch, delivery, provider recovery
 │   ├── catalog.ts     # Conductor project catalog lookups
 │   ├── sync.ts        # Discovery of Cloud workspaces created elsewhere
@@ -77,7 +86,8 @@ src/
 │   ├── db.ts          # SQLite init, schema, migrations
 │   └── queries.ts     # CRUD operations
 ├── integrations/
-│   └── conductor-api.ts  # Supported Conductor Cloud API transport
+│   ├── conductor-api.ts  # Supported Conductor Cloud API transport
+│   └── conductor-mcp.ts  # Read-only client for Conductor's hosted MCP server
 ├── lanes/
 │   ├── config.ts          # Optional lanes.json loading
 │   ├── decide.ts          # Pure queue/nudge/create decisions
@@ -91,6 +101,34 @@ src/
 └── types/
     └── index.ts       # TypeScript interfaces
 ```
+
+## Mission Control (cloud-only mode)
+
+In cloud-only mode, Telegram is the mobile control surface for Conductor: one place to see what is running, what is waiting for you, and to start, steer, or stop work.
+
+**Home.** `/home` (and `/start` in the bot's private chat) opens Mission Control: counters for Running, Need you, and Done today; what needs your attention (open questions, failures, blocked work); and a table of running agents with their model, how long they have run, and their latest progress. Tap a counter to filter the view and tap it again to clear the filter. Buttons below open **+ New task**, **Workspaces**, **Inbox**, and **Activity**. In a private chat, home is a live widget where Telegram supports widgets; in a group, or where widgets are unavailable, it is a card with buttons. An open view refreshes in place at most every 15 seconds, only when what it shows has changed, for six hours after you last used it. A pending question can be answered in two taps from home.
+
+**Workspace cards.** In a workspace's topic, `/status` shows its control card: state, model and effort, latest progress, any open question, and its pull request. Its buttons are Preview, Latest reply, Threads, New agent, Review, More (sleep or wake, archive, sections, files, and a copyable Conductor link), Cancel turn, and Stop all. A topic opened for new work gets a card that keeps itself current, silently, at most every 30 seconds. Elsewhere, the same card leads back home and into the topic.
+
+**Guided launch.** `/new` (or **+ New task**) asks for a project, then a model, with your Conductor favorites first, then optional effort and fast mode; the next message you send is the task. **New agent** on a workspace card does the same for a new thread in that workspace. A choice applies to that one workspace or thread and never changes the configured default or the recovery order.
+
+**Plain language and voice.** Short, whole requests about your work are understood without a command, typed or spoken:
+
+| You say | Mission Control |
+|---------|-----------------|
+| "What's waiting for me?" | Opens the inbox |
+| "Show me everything running" | Opens home filtered to running work |
+| "Start a new Codex agent here" | Starts guided selection for a new agent in this workspace |
+| "Show me the preview" | Shows this workspace's preview |
+| "What happened overnight?" | Summarizes recent activity |
+| "Move this into Backend" | Proposes moving the workspace to the Backend section |
+| "Stop this agent, not the others" | Asks before canceling the turn of the agent you replied to, or asks which agent; the others keep running |
+
+A fast local check runs first; anything longer, multi-line, carrying files, or merely mentioning those words is ordinary work and goes to the agent unchanged. Ambiguous requests in General can be recognized by the Conductor AI router instead. Views open at once; anything inferred that changes state (section moves, cancel, stop, sleep, archive) always asks first, while typed commands act at once. `/send` and every other command skip the check. A voice note with nothing else in it is checked after transcription and its status card shows what was heard. Set `TELEGRAM_NATURAL_LANGUAGE=off` to turn this off.
+
+**Presentation.** Replies, cards, and tables use Telegram rich messages with styled buttons, expandable details, native tables, and copy buttons. Progress in a private chat appears as a short-lived draft, while final answers arrive as messages of their own. In groups, quick lookups such as Latest reply are shown only to you as ephemeral messages where Telegram allows it. Notifications are reserved for questions, failures, and final answers; acknowledgements, progress, and card updates are silent. Every rich feature has a fallback: a Telegram method the bot cannot use is remembered for six hours and then tried again, and meanwhile the same content is sent in a simpler form (formatted HTML for rich messages, a card instead of the widget, a quiet message instead of a draft). `/setup topics` in the bot's private chat turns on Telegram's topic sidebar there, so new work opens its own private topic.
+
+**Safety.** Buttons carry an opaque id bound to the owner, chat, and card; the action, expiry, and single use are kept in the gateway database. A stale, foreign, or reused button is refused with a short explanation, and a change applies once even when pressed twice or retried after an outage. Hosted MCP is used for reads only: every mutation goes through the native API, and an uncertain mutation is never retried through another transport. Hybrid installs, durable lanes, emailed approval codes, and agent permissions are unchanged.
 
 ## Telegram bot commands
 
@@ -121,6 +159,29 @@ src/
 | `/stop` | `/stop <name>` | Stop a running workspace |
 | `/repos` | `/repos` | List available repositories (tap to select) |
 | `/help` | `/help` | Show help message |
+
+In cloud-only mode, `/help` and Telegram's command menu are generated from one [command registry](src/cloud/registry.ts), so they always match what the gateway answers. Mission Control adds:
+
+| Command | Usage | Description |
+|---------|-------|-------------|
+| `/home` | `/home` | Mission Control: everything running and waiting (also `/dashboard`, and `/start` in the private chat) |
+| `/new` | `/new [project]` | Start a task: choose a project and model, then send the task. In a repo topic it starts in that topic's project |
+| `/inbox` | `/inbox` | Questions, failures, and blocked work waiting for you |
+| `/workspaces` | `/workspaces [archived\|conductor\|search]` | Find followed work, restore archived work, or link workspaces started in the Conductor app |
+| `/activity` | `/activity [hours]` | What happened recently, including each workspace's latest reply: hours, days, `overnight`, or `week` (default 12 hours, max 7 days) |
+| `/models` | `/models` | Models you can launch, live from Conductor, favorites first |
+| `/threads` | `/threads [new <prompt>\|archived]` | Choose, start, archive, or reopen agent threads |
+| `/cancel` | `/cancel` | Cancel the current turn only; other agents keep running. A reply to one agent's message cancels only that agent |
+| `/stop` | `/stop` | Stop every agent in the workspace |
+| `/resume` | `/resume [instructions]` | Explicitly continue stopped or sleeping work; old queued work is never replayed |
+| `/sleep` | `/sleep` | Put the workspace to sleep; the next message wakes it |
+| `/archive` | `/archive` | Archive the workspace and close its topic |
+| `/restore` | `/restore [workspace]` | Bring an archived workspace back |
+| `/preview` | `/preview [port\|off]` | Show, share, change, or remove the workspace preview |
+| `/sections` | `/sections [new <name>]` | Move the workspace between Conductor sections |
+| `/files` | `/files` | Files exchanged with the workspace |
+| `/answer` | `/answer <question number> <answer>` | Answer an open question by its number from `/decisions` |
+| `/setup` | `/setup topics` | In the bot's private chat, open each new task in its own topic |
 
 Ways to target work from Telegram:
 
@@ -243,6 +304,8 @@ If you want to configure the bot manually instead of using the CLI wizard, the b
 6. Leave `OWNER_USER_ID` empty.
 7. Restart the bot only if you are running it with hardcoded env vars outside the CLI.
 
+In cloud-only mode, send `/setup topics` in the private chat to turn on Telegram's topic sidebar there. New work then opens its own private topic, listed in the sidebar; existing work stays where it is.
+
 ### Forum topic mode
 
 Add the bot to your target group, make it admin, then run setup in that group.
@@ -317,6 +380,16 @@ Config is stored at `~/.conductor-telegram/config.json` (created by `setup`).
 | | `BELONG_APPROVAL_CHANNEL_KEY` | Approval channel key (at least 40 characters): lets Telegram and the CLI ask Command Center for an emailed approval code for human lane controls; never given to the worker. Replaces the retired `BELONG_HUMAN_APPROVAL_KEY` |
 | | `GITLAB_TOKEN` | GitLab API token, required by manifests with GitLab-delivered lanes or canonical GitLab evidence |
 | | `TELEGRAM_WHISPER_MODEL` | whisper.cpp model name or path (default: `base`) |
+| | `TELEGRAM_RICH_MESSAGES` | Cloud-only: `off` sends formatted HTML instead of Telegram rich messages (default: on) |
+| | `TELEGRAM_PROGRESS_DRAFTS` | Cloud-only: `off` shows private-chat progress as a quiet message instead of a draft (default: on) |
+| | `TELEGRAM_WIDGETS` | Cloud-only: `off` shows Mission Control as a card in private chats instead of a live widget (default: on) |
+| | `TELEGRAM_EPHEMERAL` | Cloud-only: `off` posts quick lookups in groups as normal messages (default: on) |
+| | `TELEGRAM_CONTROL_CARDS` | Cloud-only: `off` stops new workspace topics from getting a self-updating control card (default: on) |
+| | `TELEGRAM_COMMAND_MENU` | Cloud-only: `off` leaves Telegram's command menu untouched at startup (default: set from the command registry) |
+| | `TELEGRAM_NATURAL_LANGUAGE` | Cloud-only: `off` disables plain-language and voice requests to Mission Control (default: on) |
+| | `TELEGRAM_NATIVE_ATTACHMENTS` | Cloud-only: `off` sends files as signed links instead of native Conductor attachments (default: on) |
+| | `CONDUCTOR_MCP_URL` | Cloud-only: hosted Conductor MCP endpoint for read-only lookups (default: the API origin's `/mcp`); `off` uses the API alone |
+| | `CONDUCTOR_MCP_TIMEOUT_MS` | Cloud-only: timeout for each hosted MCP call in milliseconds (default: `10000`, max `60000`) |
 
 Conductor app settings are read from `~/.conductor/settings.toml` first, with the legacy Conductor DB `settings` table as fallback. The bot uses Conductor's default/review model settings, Codex thinking levels, Claude effort levels, and git branch prefix settings when Telegram-specific env vars are not set.
 
