@@ -35,6 +35,9 @@ function makeFixture() {
     getMessage: async (id: string) => {const m = messages.find(m => m.id === id); if (!m) throw new ConductorApiError("Not found", 404); return m;},
     listSessionMessages: async ({sessionId, after}: any) => {const rows = messages.filter(m => m.sessionId === sessionId); return after ? rows.slice(rows.findIndex(m => m.id === after) + 1) : rows;},
     sendMessage: async (input: any) => {sends.push(input); return {messageId: input.messageId, state: "sent"};},
+    createAttachment: async (input: any) => ({attachment: {id: input.attachmentId, path: `.context/attachments/${input.filename}`},
+      upload: {url: `https://uploads.test/${input.attachmentId}`, headers: {}, expiresAt: ""}}),
+    uploadAttachment: async () => {},
     createWorkspace: async () => {throw new Error("Discovery must not create native work");},
     cancelSession: async () => {throw new Error("Discovery must not stop native work");},
   };
@@ -247,7 +250,7 @@ test("stop arriving during thread validation prevents selection and dispatch", (
 
 test("thread choices preserve prepared attachments and cannot send after stop", () => fixture(async f => {
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
-  Object.assign(f.engine.bridge, {file: () => ({name: "screenshot.png"}), link: () => "https://bridge.test/file"});
+  Object.assign(f.engine.bridge, {file: () => ({name: "screenshot.png"}), read: () => Buffer.from("png"), link: () => "https://bridge.test/file"});
   f.engine.queue("attached", {type: "send", trackedId: id, prompt: "Read this\n  exact spacing", fileIds: ["image-1"]});
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
   const keyboard = JSON.parse(f.store.row("attached:choose-thread:0")!.payload).payload.reply_markup.inline_keyboard.flat();
@@ -255,7 +258,8 @@ test("thread choices preserve prepared attachments and cannot send after stop", 
   assert.deepEqual(JSON.parse(f.store.row("attached:selected")!.payload).fileIds, ["image-1"]);
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
   assert.match(f.sends[0].message, /^Read this\n  exact spacing\n/);
-  assert.match(f.sends[0].message, /screenshot.png \(attachment ID image-1\): https:\/\/bridge.test\/file/);
+  assert.match(f.sends[0].message, /Attached files: \.context\/attachments\/screenshot\.png/);
+  assert.equal(f.sends[0].attachments.length, 1, "the prepared file travels into the chosen thread");
 
   f.store.clear(`selected-thread:${id}`);
   f.engine.queue("stopped-choice", {type: "send", trackedId: id, prompt: "must not run"});
@@ -271,7 +275,7 @@ test("media preparation retains the thread selected when the attachment arrived"
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
   f.store.bind(id, {...f.store.binding(id)!, sessionId: "old"});
   f.store.set(`selected-thread:${id}`, "old");
-  Object.assign(f.engine.bridge, {save: () => "image-1", file: () => ({name: "photo.png"}), link: () => "https://bridge.test/file"});
+  Object.assign(f.engine.bridge, {save: () => "image-1", file: () => ({name: "photo.png"}), read: () => Buffer.from("image bytes"), link: () => "https://bridge.test/file"});
   const previousFetch = globalThis.fetch, previousToken = process.env.BOT_TOKEN;
   globalThis.fetch = async () => new Response("image bytes");
   process.env.BOT_TOKEN = "test-placeholder";

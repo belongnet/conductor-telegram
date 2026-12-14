@@ -827,3 +827,89 @@ test("a workspace Conductor reports as unstarted is read like any other lifecycl
   assert.equal((await client.listWorkspaces({ mine: true }))[0]?.state, "unstarted");
   assert.equal((await client.getWorkspaceStatus("w1")).status, "unstarted");
 });
+
+function recorder(routes: Record<string, (body: any, init: RequestInit) => Response | Promise<Response>>) {
+  const calls: Array<{ method: string; url: URL; body: any; headers: Headers }> = [];
+  const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = new URL(String(input));
+    const method = init.method ?? "GET";
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : init.body;
+    calls.push({ method, url, body, headers: new Headers(init.headers) });
+    const route = routes[`${method} ${url.host === "conductor.test" ? url.pathname : url.href}`];
+    if (!route) return new Response(JSON.stringify({ userMessage: "Route not found" }), { status: 404, headers: { "content-type": "application/json" } });
+    return route(body, init);
+  }) as typeof fetch;
+  return { calls, fetcher };
+}
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+test("native attachments: caller-chosen ids, a key-free upload, and message attachment ids", async () => {
+  const id = "4f9c4b3a-1d2e-4f00-8a00-000000000001";
+  const { calls, fetcher } = recorder({
+    "POST /v0/sessions/s-1/attachments": (body) => json({ attachment: { id: body.attachmentId, path: ".context/attachments/shot.png" },
+      upload: { url: "https://uploads.test/put?sig=1", headers: { "content-type": "image/png" }, expiresAt: "2026-12-14T00:15:00Z" } }, 201),
+    "PUT https://uploads.test/put?sig=1": () => new Response(null, { status: 200 }),
+    "POST /v0/sessions/s-1/messages": (body) => json({ messageId: body.messageId, state: "queued" }, 201),
+    "GET /v0/sessions/s-1/attachments/a-2": () => json({ attachment: { id: "a-2", path: "p", contentType: "text/plain", byteSize: 2 },
+      download: { url: "https://downloads.test/a-2", expiresAt: "later" } }),
+    "GET https://downloads.test/a-2": () => new Response("hi"),
+    "GET https://downloads.test/big": () => new Response("x".repeat(64)),
+  });
+  const client = new ConductorApiClient(config(), fetcher);
+  const created = await client.createAttachment({ sessionId: "s-1", attachmentId: id, filename: "shot.png", contentType: "image/png", byteSize: 3 });
+  assert.deepEqual(calls[0].body, { attachmentId: id, filename: "shot.png", contentType: "image/png", byteSize: 3 });
+  await client.uploadAttachment(created.upload, Buffer.from("png"));
+  assert.equal(calls[1].method, "PUT");
+  assert.equal(calls[1].headers.get("authorization"), null, "the API key never reaches the storage host");
+  assert.equal(calls[1].headers.get("content-type"), "image/png");
+  const message = await client.sendMessage({ sessionId: "s-1", messageId: "5f9c4b3a-1d2e-4f00-8a00-000000000002", message: "look", attachments: [id] });
+  assert.equal(message.state, "queued");
+  assert.deepEqual(calls[2].body.attachments, [{ id }]);
+  await assert.rejects(client.sendMessage({ sessionId: "s-1", messageId: "m", message: "x", attachments: Array.from({ length: 11 }, (_, i) => `a-${i}`) }), /10/);
+  await assert.rejects(client.createAttachment({ sessionId: "s-1", filename: "huge.bin", contentType: "application/octet-stream", byteSize: 101 * 1024 * 1024 }), /100 MB/);
+  const download = await client.getAttachment("s-1", "a-2");
+  assert.equal((await client.downloadAttachment(download.download.url, 10)).toString(), "hi");
+  await assert.rejects(client.downloadAttachment("https://downloads.test/big", 10), (error: ConductorApiError) => error.status === 413);
+  await assert.rejects(client.downloadAttachment("http://downloads.test/insecure", 10), /non-HTTPS/);
+  await assert.rejects(client.uploadAttachment({ url: "http://uploads.test/x", headers: {}, expiresAt: "" }, Buffer.from("x")), /non-HTTPS/);
+});
+
+test("lifecycle, previews, sections, and favorites follow the published contract", async () => {
+  const { calls, fetcher } = recorder({
+    "POST /v0/workspaces/w-1/sleep": () => json({ workspaceId: "w-1", status: "sleeping" }),
+    "POST /v0/workspaces/w-1/unarchive": () => json({ workspaceId: "w-1", status: "ready" }),
+    "POST /v0/sessions/s-1/unarchive": () => json({ workspaceId: "w-1", sessionId: "s-1", status: "unarchived" }),
+    "GET /v0/workspaces/w-1/preview": () => json({ preview: null }),
+    "PUT /v0/workspaces/w-1/preview": (body) => json({ preview: { port: body.port, url: "https://w-1.preview.test" } }),
+    "DELETE /v0/workspaces/w-1/preview": () => json({ preview: null }),
+    "GET /v0/sections": () => json({ data: [{ id: "sec-1", name: "Backend", workspaceIds: ["w-1"] }], offset: 0, hasMore: false }),
+    "POST /v0/sections": (body) => json({ section: { id: "sec-2", name: body.name, workspaceIds: [] } }),
+    "DELETE /v0/sections/sec-2": () => json({ section: { id: "sec-2", name: "Later", workspaceIds: [] } }),
+    "PUT /v0/workspaces/w-1/section": () => json({ ok: true }),
+    "GET /v0/favorite-models": () => json({ favoriteModels: [{ agent: "codex", model: "gpt-6.2-sol", effort: "high", fastMode: true }] }),
+    "GET /v0/workspaces": () => json({ data: [], offset: 0, hasMore: false }),
+  });
+  const client = new ConductorApiClient(config(), fetcher);
+  assert.equal((await client.sleepWorkspace("w-1")).status, "sleeping");
+  assert.equal((await client.unarchiveWorkspace("w-1")).status, "ready");
+  assert.equal((await client.unarchiveSession("s-1")).status, "unarchived");
+  assert.equal(await client.getWorkspacePreview("w-1"), null);
+  assert.deepEqual(await client.setWorkspacePreview("w-1", 3000), { port: 3000, url: "https://w-1.preview.test" });
+  await assert.rejects(client.setWorkspacePreview("w-1", 0), /1 to 65535/);
+  await assert.rejects(client.setWorkspacePreview("w-1", 70000), /1 to 65535/);
+  assert.equal(await client.deleteWorkspacePreview("w-1"), null);
+  assert.equal((await client.listSections())[0].name, "Backend");
+  assert.equal((await client.createSection({ name: "Later" })).id, "sec-2");
+  assert.equal((await client.deleteSection("sec-2")).id, "sec-2");
+  await client.setWorkspaceSection("w-1", null);
+  assert.deepEqual(calls.at(-1)!.body, { sectionId: null });
+  assert.deepEqual(await client.listFavoriteModels(), [{ agent: "codex", model: "gpt-6.2-sol", effort: "high", fastMode: true }]);
+  await client.listWorkspaces({ creator: "user-1", state: ["ready", "sleeping"], includeArchived: true, since: "2026-12-01T00:00:00Z" });
+  const query = calls.at(-1)!.url.searchParams;
+  assert.equal(query.get("creator"), "user-1");
+  assert.equal(query.get("state"), "ready,sleeping");
+  assert.equal(query.get("includeArchived"), "true");
+  assert.equal(query.get("since"), "2026-12-01T00:00:00Z");
+  const foreign = new ConductorApiClient(config(), recorder({ "POST /v0/workspaces/w-1/sleep": () => json({ workspaceId: "w-2", status: "sleeping" }) }).fetcher);
+  await assert.rejects(foreign.sleepWorkspace("w-1"), /mismatch|identity/i);
+});

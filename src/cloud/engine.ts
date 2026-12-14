@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ConductorApiClient, ConductorApiMessage, ConductorApiSession } from "../integrations/conductor-api.js";
-import { ConductorApiError } from "../integrations/conductor-api.js";
+import { CONDUCTOR_ATTACHMENTS_PER_MESSAGE, ConductorApiError } from "../integrations/conductor-api.js";
+import { contentTypeFor } from "./media-types.js";
+import type { ConductorMcpClient } from "../integrations/conductor-mcp.js";
+import { ConductorReads } from "./reads.js";
+import { ModelCatalog } from "./models.js";
 import { deterministicUuid } from "../lanes/controller-policy.js";
 import { assistantTextFromTranscriptEvent, GITHUB_PR_URL_RE, githubPrUrlMatchesRepo } from "../lanes/decide.js";
 import { findSubmittedMessage, isSubmittedMessage, messageEnvelope, nativeTurnFailure, nativeSessionProvider, ATTACHMENTS_ONLY_PROMPT } from "./messages.js";
@@ -16,7 +20,7 @@ import { telegramReplyText } from "../bot/format.js";
 import { clip, creationKey, taskTitle, threadLabel, threadName, threadTitle, workspaceName } from "./names.js";
 import type { Workspace } from "../types/index.js";
 
-export interface Provider { agent: "claude" | "codex" | "cursor"; model: string; effort: string }
+export interface Provider { agent: "claude" | "codex" | "cursor"; model: string; effort: string; fastMode?: boolean }
 export const DEFAULT_PROVIDERS: Provider[] = [
   // Newest model of each family only (Fable 5.2, Opus 5.5, GPT-6.1 Sol).
   { agent: "claude", model: "fable-5-2", effort: "high" },
@@ -156,12 +160,38 @@ function reviewLookupMustRetry(error: unknown): boolean {
   return !(error instanceof GitHubError && error.status === 404 && !error.rateLimited);
 }
 
+/** How a turn's files reach the agent: uploaded into the Conductor session, or as signed links to download. */
+export type AttachmentTransport = "native" | "links";
+interface AttachmentProgress {
+  sessionId: string;
+  items: Array<{ fileId: string; attempt: number; id?: string; path?: string }>;
+}
+/** After Conductor says it has no attachment endpoint, links are used for an hour before asking again. */
+const NATIVE_ATTACHMENTS_RECHECK_MS = 3600_000;
+
 export class CloudEngine {
   readonly catalog: ProjectCatalog;
+  private liveReads?: ConductorReads;
+  private modelCatalog?: ModelCatalog;
   constructor(readonly store: GatewayStore, readonly api: ConductorApiClient, readonly bridge: FileBridge,
     readonly github: CloudGitHub, readonly providers = DEFAULT_PROVIDERS, readonly nativeReviews = false,
-    readonly reviewProvider: {agent?: Provider["agent"]; model?: string} = {}) {
+    readonly reviewProvider: {agent?: Provider["agent"]; model?: string} = {}, readonly attachments: AttachmentTransport = "native") {
     this.catalog = new ProjectCatalog(api, store);
+  }
+
+  /** Interactive lookups: Conductor's hosted MCP server when one is configured, the API otherwise. */
+  get reads(): ConductorReads {
+    return this.liveReads ??= new ConductorReads(this.api, null);
+  }
+
+  /** What can be launched, live from Conductor when it can say, else the configured providers. */
+  get models(): ModelCatalog {
+    return this.modelCatalog ??= new ModelCatalog(this.store, this.reads, this.providers);
+  }
+
+  useHostedMcp(mcp: ConductorMcpClient | null): void {
+    this.liveReads = new ConductorReads(this.api, mcp);
+    this.modelCatalog = undefined;
   }
 
   notify(id: string, trackedId: string, text: string, sessionId?: string, options: { markdown?: boolean; silent?: boolean; allowRetired?: boolean } = {}): void {
@@ -445,7 +475,7 @@ export class CloudEngine {
         this.store.set(`bridge-token:${ws.id}`, credential);
         this.store.set(`create-attempt:${row.id}`, true);
         try { created = await this.api.createWorkspace({ projectId: project.id, name, agent: provider.agent, model: provider.model,
-          ...(provider.agent !== "cursor" ? { effort: provider.effort } : {}),
+          ...(provider.agent !== "cursor" ? { effort: provider.effort } : {}), ...(provider.fastMode ? { fastMode: true } : {}),
           env: { TELEGRAM_BRIDGE_URL: this.bridge.publicUrl, TELEGRAM_BRIDGE_TOKEN: credential,
             TELEGRAM_TRACKED_WORKSPACE_ID: ws.id } }); }
         catch (error) {
@@ -833,7 +863,8 @@ export class CloudEngine {
         this.store.set(`session-attempt:${row.id}`, true);
         try {
           const created = await this.api.createSession({ workspaceId: binding.workspaceId, name,
-            agent: provider.agent, model: provider.model, ...(provider.agent !== "cursor" ? { effort: provider.effort } : {}) });
+            agent: provider.agent, model: provider.model, ...(provider.agent !== "cursor" ? { effort: provider.effort } : {}),
+            ...(provider.fastMode ? { fastMode: true } : {}) });
           sessionId = created.id;
         } catch (error) {
           if (error instanceof ConductorApiError && error.status === 429) this.store.set(`session-attempt:${row.id}`, false);
@@ -911,16 +942,22 @@ export class CloudEngine {
     const fileIds = action.fileIds ?? (action.recovery
       ? this.recoveryFileIds({trackedId: action.trackedId, episode: action.episode ?? previous?.episode,
           fileIds: previous?.trackedId === action.trackedId ? previous.fileIds : undefined}) : []);
-    let payload = this.store.get<{ message: string; messageId: string }>(`send:${row.id}`);
+    let payload = this.store.get<{ message: string; messageId: string; attachments?: string[] }>(`send:${row.id}`);
     if (!payload) {
-      const files = fileIds.map(id => {
+      // The payload is written once, after every file is in the session, and never changes: a retry resends exactly it.
+      const native = await this.attachNative(row, action, sessionId, fileIds);
+      if (native === "stopped") { await this.api.cancelSession(sessionId); return; }
+      const files = native ? [] : fileIds.map(id => {
         const file = this.bridge.file(id, action.trackedId);
         if (!file) throw new TerminalError("Attachment missing from this workspace");
         return `${file.name} (attachment ID ${id}): ${this.bridge.link(id, action.trackedId)}`;
       });
       const bridged = !!this.store.db.prepare("SELECT 1 FROM gateway_credentials WHERE workspace_id=? AND revoked=0 LIMIT 1").get(action.trackedId);
-      payload = { messageId: deterministicUuid("telegram", row.id), message: `${action.prompt ?? ""}${files.length ? `\n\nDownload these user attachments before work:\n${files.join("\n")}${bridged ? "" : "\nAttachment links expire after 15 minutes; download them first."}` : ""}\n\n${this.bridgeInstructions(bridged)}\n\nWrite concise replies for Telegram: use short paragraphs, Markdown headings, lists, and descriptive links. Keep bridge instructions, attachment IDs, and signed download URLs out of your replies.` };
+      const attached = native?.length ? `\n\nAttached files: ${native.map(item => item.path ?? item.name).join(", ")}` : "";
+      payload = { messageId: deterministicUuid("telegram", row.id), message: `${action.prompt ?? ""}${attached}${files.length ? `\n\nDownload these user attachments before work:\n${files.join("\n")}${bridged ? "" : "\nAttachment links expire after 15 minutes; download them first."}` : ""}\n\n${this.bridgeInstructions(bridged)}\n\nWrite concise replies for Telegram: use short paragraphs, Markdown headings, lists, and descriptive links. Keep bridge instructions, attachment IDs, and signed download URLs out of your replies.`,
+        ...(native?.length ? { attachments: native.map(item => item.id) } : {}) };
       this.store.set(`send:${row.id}`, payload);
+      this.store.clear(`attachments:${row.id}`);
     }
     const existing = await findSubmittedMessage(this.api, sessionId, payload.messageId);
     if (existing && !messageContainsExactText(existing.content, payload.message)) throw new TerminalError("Message identity mismatch");
@@ -990,6 +1027,55 @@ export class CloudEngine {
     updateWorkspaceStatus(action.trackedId, "running");
     this.store.set(`poll-after:${action.trackedId}`, 0);
     this.status(`${row.id}:sent`, action.trackedId, statusId, receipt, sessionId);
+  }
+
+  /**
+   * Puts a turn's files into the Conductor session it is sent to, so the agent reads them from its own workspace.
+   *
+   * Each file is allocated under a fresh caller-chosen id and uploaded, and only a file whose upload finished is kept.
+   * An allocation whose response or upload was lost is never reused or referenced, so a retry cannot attach a file
+   * twice or half. `null` sends signed links instead: Conductor has no attachment endpoint, refused these files, or
+   * there are more than one message can carry.
+   */
+  private async attachNative(row: QueueRow, action: CloudAction, sessionId: string, fileIds: string[]):
+    Promise<Array<{ id: string; name: string; path?: string }> | "stopped" | null> {
+    if (!fileIds.length || this.attachments !== "native" || fileIds.length > CONDUCTOR_ATTACHMENTS_PER_MESSAGE) return null;
+    if ((this.store.get<number>("native-attachments-unsupported") ?? 0) > Date.now()) return null;
+    const key = `attachments:${row.id}`;
+    let progress = this.store.get<AttachmentProgress>(key);
+    if (!progress || progress.sessionId !== sessionId) progress = { sessionId, items: fileIds.map(fileId => ({ fileId, attempt: 0 })) };
+    const names = new Map<string, string>();
+    for (const item of progress.items) {
+      const file = this.bridge.file(item.fileId, action.trackedId);
+      if (!file) throw new TerminalError("Attachment missing from this workspace");
+      names.set(item.fileId, file.name);
+      if (item.id) continue;
+      if (this.stopped(row, action)) return "stopped";
+      const bytes = this.bridge.read(item.fileId, action.trackedId);
+      const attachmentId = deterministicUuid("conductor-attachment", row.id, sessionId, item.fileId, item.attempt);
+      // The attempt is spent before the request, so an id whose fate is unknown is never offered again.
+      item.attempt += 1;
+      this.store.set(key, progress);
+      let created: Awaited<ReturnType<ConductorApiClient["createAttachment"]>>;
+      try {
+        created = await this.api.createAttachment({ sessionId, attachmentId, filename: file.name, contentType: contentTypeFor(file.name), byteSize: bytes.length });
+      } catch (error) {
+        if (error instanceof ConductorApiError && [404, 405, 501].includes(error.status ?? 0)) {
+          // A missing session is that session's problem; a missing endpoint is the deployment's.
+          await this.api.getSessionStatus(sessionId);
+          this.store.set("native-attachments-unsupported", Date.now() + NATIVE_ATTACHMENTS_RECHECK_MS);
+          this.store.clear(key);
+          return null;
+        }
+        if (conductorApiRejected(error)) { this.store.clear(key); return null; }
+        throw error;
+      }
+      await this.api.uploadAttachment(created.upload, bytes);
+      item.id = created.attachment.id;
+      item.path = created.attachment.path || undefined;
+      this.store.set(key, progress);
+    }
+    return progress.items.map(item => ({ id: item.id!, name: names.get(item.fileId) ?? "attachment", path: item.path }));
   }
 
   private sentCard(action: CloudAction, state: SessionState): string {

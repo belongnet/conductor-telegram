@@ -29,6 +29,7 @@ export interface CloudBinding {
   agent: "claude" | "codex" | "cursor";
   model: string;
   effort: string;
+  fastMode?: boolean;
   stopped: boolean;
   synced?: boolean;
 }

@@ -36,6 +36,9 @@ function createFixture() {
   // Conductor's own name for the workspace. The default is no creation key, so a poll never retitles it.
   const remote = { name: "workspace" };
   const renames: string[] = [];
+  // Files uploaded into Conductor sessions, by attachment id.
+  const uploads: Array<{ sessionId: string; id: string; filename: string; contentType: string; bytes: string }> = [];
+  const allocated = new Map<string, any>();
   const api = {
     listProjects: async () => [{ id: "p1", name: "repo", gitRemote: "git@github.com:org/repo.git" }],
     getIdentity: async () => ({ userId: "owner" }),
@@ -50,7 +53,15 @@ function createFixture() {
     createSession: async (input: any) => { const session = { id: `s${sessions.length + 1}`, name: input.name, deepLink: "conductor://session" }; sessions.push(session); return session; },
     getSessionStatus: async (sessionId: string) => ({ workspaceId: "w1", sessionId, status: sessionStatus, errorMessage }),
     getMessage: async (id: string) => { const message = messages.find(m => m.id === id); if (!message) throw new ConductorApiError("Not found", 404); return message; },
-    sendMessage: async (input: any) => { sends++; messages.push({ id: input.messageId, sessionId: input.sessionId, type: "user", content: input.message, sessionIndex: messages.length, receivedAt: new Date().toISOString() }); return { messageId: input.messageId, state: "sent" }; },
+    sendMessage: async (input: any) => { sends++; messages.push({ id: input.messageId, sessionId: input.sessionId, type: "user", content: input.message, attachments: input.attachments, sessionIndex: messages.length, receivedAt: new Date().toISOString() }); return { messageId: input.messageId, state: "sent" }; },
+    createAttachment: async (input: any) => {
+      allocated.set(input.attachmentId, input);
+      return { attachment: { id: input.attachmentId, path: `.context/attachments/${input.filename}` }, upload: { url: `https://uploads.test/${input.attachmentId}`, headers: {}, expiresAt: "" } };
+    },
+    uploadAttachment: async (upload: any, bytes: Buffer) => {
+      const id = upload.url.split("/").at(-1); const input = allocated.get(id);
+      uploads.push({ sessionId: input.sessionId, id, filename: input.filename, contentType: input.contentType, bytes: bytes.toString() });
+    },
     listSessionMessages: async ({ sessionId, after }: any) => {
       const filtered = messages.filter(m => m.sessionId === sessionId); const index = filtered.findIndex(m => m.id === after);
       return after ? filtered.slice(index + 1) : filtered;
@@ -65,7 +76,7 @@ function createFixture() {
   engine.github.access = async () => ({readable: true, status: 200});
   store.set("conductor-user-id", "owner");
   async function launch() { engine.queue("launch", { type: "launch", trackedId: ws.id, projectId: "p1", prompt: "Fix\nthe bug" }); await processQueue(store, ["cloud"], r => engine.action(r)); }
-  return { dir, store, ws, bridge, api, engine, messages, sessions, remote, renames, launch, counts: () => ({ creates, sends }),
+  return { dir, store, ws, bridge, api, engine, messages, sessions, remote, renames, uploads, launch, counts: () => ({ creates, sends }),
     status: (value: typeof sessionStatus, detail = errorMessage) => { sessionStatus = value; errorMessage = detail; store.set(`poll-after:${ws.id}`, 0); } };
 }
 
@@ -579,12 +590,11 @@ for (const legacy of [false, true]) test(`attachments survive repeated provider 
     await processQueue(f.store, ["cloud"], r => f.engine.action(r));
     const message = f.messages.at(-1)!;
     assert.equal(message.sessionId, `s${attempt + 2}`);
-    const links = message.content.match(/http:\/\/127\.0\.0\.1\/v1\/attachments\/[^\s]+/g) ?? [];
-    assert.equal(links.length, 2, "replacement session receives both attachments without the original transcript");
-    assert.deepEqual(links.map((link: string) => {
-      const url = new URL(link);
-      return f.bridge.validLink(url.pathname.split("/").at(-1)!, url.searchParams.get("token")!)?.id;
-    }), fileIds, "replacement links are fresh and readable");
+    const uploaded = f.uploads.filter(upload => upload.sessionId === message.sessionId);
+    assert.deepEqual(uploaded.map(upload => [upload.filename, upload.bytes]), [["photo.jpg", "photo.jpg"], ["notes.txt", "notes.txt"]],
+      "replacement session receives both attachments without the original transcript");
+    assert.deepEqual(message.attachments, uploaded.map(upload => upload.id), "the files travel with the message itself");
+    assert.doesNotMatch(message.content, /\/v1\/attachments\//, "no signed links when Conductor takes the files");
     assert.deepEqual(f.store.get<any>(`session:${message.sessionId}`).fileIds, fileIds);
     assert.match(message.content, /verify external effects before retrying/i);
   }
@@ -594,10 +604,11 @@ for (const legacy of [false, true]) test(`attachments survive repeated provider 
   f.status("error");
   await f.engine.pollWorkspace(f.ws.id, f.store.binding(f.ws.id)!);
   await processQueue(f.store, ["cloud"], r => f.engine.action(r));
-  assert.doesNotMatch(f.messages.at(-1)!.content, /\(attachment ID /, "a new turn does not inherit the previous task's files");
+  assert.equal(f.messages.at(-1)!.attachments, undefined, "a new turn does not inherit the previous task's files");
+  assert.doesNotMatch(f.messages.at(-1)!.content, /\(attachment ID |Attached files/);
 }));
 
-for (const sleeping of [false, true]) test(`attachments get fresh links on ${sleeping ? "wake" : "same-session resume"}`, () => fixture(async f => {
+for (const sleeping of [false, true]) test(`attachments are attached again on ${sleeping ? "wake" : "same-session resume"}`, () => fixture(async f => {
   const fileId = f.bridge.save(f.ws.id, "evidence.txt", Buffer.from("evidence"));
   f.engine.queue("launch", {type: "launch", trackedId: f.ws.id, projectId: "p1", prompt: "Read the file", fileIds: [fileId]});
   await processQueue(f.store, ["cloud"], r => f.engine.action(r));
@@ -612,9 +623,11 @@ for (const sleeping of [false, true]) test(`attachments get fresh links on ${sle
   assert.deepEqual(f.counts(), {creates: 1, sends: 2});
   const message = f.messages.at(-1)!;
   assert.equal(message.sessionId, "s1");
-  const links = message.content.match(/http:\/\/127\.0\.0\.1\/v1\/attachments\/[^\s]+/g) ?? [];
-  assert.equal(links.length, 1);
-  assert.ok(f.bridge.validLink(fileId, new URL(links[0]).searchParams.get("token")!));
+  assert.equal(message.attachments.length, 1);
+  assert.deepEqual(f.uploads.map(upload => [upload.sessionId, upload.filename, upload.contentType]),
+    [["s1", "evidence.txt", "text/plain"], ["s1", "evidence.txt", "text/plain"]]);
+  assert.notEqual(f.messages[0].attachments[0], message.attachments[0], "each turn's message carries its own upload");
+  assert.match(message.content, /Attached files: \.context\/attachments\/evidence\.txt/);
   assert.deepEqual(f.store.get<any>("session:s1").fileIds, [fileId]);
 }));
 
@@ -1656,7 +1669,51 @@ test("launched workspaces get MCP bridge instructions; workspaces without a cred
   const fileId = f.bridge.save(f.ws.id, "evidence.txt", Buffer.from("proof"));
   f.engine.queue("file-follow-up", {type: "send", trackedId: f.ws.id, prompt: "Inspect this", fileIds: [fileId]});
   await processQueue(f.store, ["cloud"], r => f.engine.action(r));
-  assert.match(f.messages[2].content, /Attachment links expire after 15 minutes; download them first\./);
+  assert.equal(f.messages[2].attachments.length, 1, "files go into the session, even without a bridge credential");
+  assert.doesNotMatch(f.messages[2].content, /Attachment links expire/);
+}));
+
+test("attachments fall back to signed links only when Conductor cannot take them", () => fixture(async f => {
+  await f.launch();
+  const created: string[] = [];
+  f.api.createAttachment = async (input: any) => { created.push(input.attachmentId); throw new ConductorApiError("Route not found", 404); };
+  const fileId = f.bridge.save(f.ws.id, "evidence.txt", Buffer.from("proof"));
+  f.engine.queue("linked", {type: "send", trackedId: f.ws.id, prompt: "Inspect this", fileIds: [fileId]});
+  await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  const message = f.messages.at(-1)!;
+  assert.equal(message.attachments, undefined);
+  assert.match(message.content, /evidence\.txt \(attachment ID [\w-]+\): http:\/\/127\.0\.0\.1\/v1\/attachments\//);
+  assert.equal(created.length, 1);
+  // Conductor was asked once; later turns go straight to links until it is worth asking again.
+  f.engine.queue("linked-again", {type: "send", trackedId: f.ws.id, prompt: "And this", fileIds: [f.bridge.save(f.ws.id, "b.txt", Buffer.from("b"))]});
+  await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  assert.equal(created.length, 1);
+  assert.match(f.messages.at(-1)!.content, /b\.txt \(attachment ID /);
+}));
+
+test("an interrupted upload is never reused: a retry allocates afresh and the message carries only finished files", () => fixture(async f => {
+  await f.launch();
+  const fileIds = ["a.png", "b.png"].map(name => f.bridge.save(f.ws.id, name, Buffer.from(name)));
+  const upload = f.api.uploadAttachment;
+  let failures = 1;
+  const attempted: string[] = [];
+  f.api.uploadAttachment = async (target: any, bytes: Buffer) => {
+    attempted.push(target.url.split("/").at(-1));
+    if (attempted.length === 2 && failures-- > 0) throw new ConductorApiError("upload connection reset", null, true);
+    return upload(target, bytes);
+  };
+  f.engine.queue("album", {type: "send", trackedId: f.ws.id, prompt: "Compare these", fileIds});
+  await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  assert.equal(f.counts().sends, 1, "nothing is sent while a file is missing");
+  assert.equal(f.store.row("album")?.state, "pending");
+  f.store.db.prepare("UPDATE gateway_queue SET available_at=0 WHERE id='album'").run();
+  await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  assert.equal(f.counts().sends, 2, "the message waits until every file is uploaded, then goes once");
+  const message = f.messages.at(-1)!;
+  assert.deepEqual(message.attachments, f.uploads.filter(item => item.sessionId === "s1").map(item => item.id));
+  assert.equal(new Set(attempted).size, 3, "the interrupted allocation is replaced, never retried");
+  assert.ok(!message.attachments.includes(attempted[1]));
+  assert.equal(f.store.get("attachments:album"), undefined, "upload progress is dropped once the message is fixed");
 }));
 
 test("document intake keeps caption and file private, releases its reservation, and deduplicates on retry", () => fixture(async f => {
@@ -1690,8 +1747,10 @@ test("document intake keeps caption and file private, releases its reservation, 
     await processQueue(f.store, ["cloud"], r => f.engine.action(r));
     const sent = f.messages.at(-1).content;
     assert.match(sent, /Check this\nagainst the task/);
-    assert.match(sent, /\/v1\/attachments\//);
-    assert.doesNotMatch(sent, /api\.telegram\.org|test-only-placeholder/);
+    assert.match(sent, /Attached files: \.context\/attachments\/input\.txt/);
+    assert.deepEqual(f.messages.at(-1).attachments, [f.uploads.at(-1)!.id], "the document is uploaded into the session");
+    assert.equal(f.uploads.at(-1)!.filename, "input.txt");
+    assert.doesNotMatch(sent, /api\.telegram\.org|test-only-placeholder|\/v1\/attachments\//);
   } finally {
     globalThis.fetch = previousFetch;
     if (previousToken === undefined) delete process.env.BOT_TOKEN; else process.env.BOT_TOKEN = previousToken;

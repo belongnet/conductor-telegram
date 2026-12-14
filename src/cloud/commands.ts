@@ -62,7 +62,7 @@ const SHORTCUTS = new Set(["ship", "qa", "investigate", "retro", "health", "chec
 const RETIRED = "That workspace is no longer in Conductor, so your message was not sent anywhere. Start new work with /run <project> <task>.";
 /** Short spellings for skills whose own name is a mouthful to type on a phone. */
 const COMMAND_ALIASES: Record<string, string> = { land: "land_and_deploy", document: "document_release" };
-const HELP = "/projects or /repos — list Conductor repositories\n/run <project> <task> — start a task\n/link [project] — show or change which project a repo topic routes to\n/sync — refresh cloud workspace topics\n/send [workspace] <message> — follow up\n/review [PR number or URL] — native review in a separate thread\n/threads — list or select a thread\n/threads new <prompt> — start a thread\n/workspaces, /status, /ping — progress and health\n/prs — PR status\n/decisions — unanswered questions\n/stop, /archive — stop work\n/rename, /renamethread — rename\nReply to a forwarded message or use its workspace topic to target it. Photos, files, and voice notes are supported.";
+const HELP = "/projects or /repos — list Conductor repositories\n/run <project> <task> — start a task\n/link [project] — show or change which project a repo topic routes to\n/sync — refresh cloud workspace topics\n/send [workspace] <message> — follow up\n/review [PR number or URL] — native review in a separate thread\n/threads — list or select a thread\n/threads new <prompt> — start a thread\n/workspaces, /status, /ping — progress and health\n/prs — PR status\n/decisions — unanswered questions\n/stop, /archive — stop work\n/rename, /renamethread — rename\nReply to a forwarded message or use its workspace topic to target it. Photos, videos, files, and voice notes are supported.";
 
 interface MediaFile { fileId: string; fileName: string; voice: boolean }
 
@@ -87,13 +87,18 @@ function mediaPayload(files: MediaFile[]): (MediaJob & { files: MediaFile[] }) |
   return files.length ? { files, ...files[0] } as MediaJob & { files: MediaFile[] } : undefined;
 }
 
-/** The file one Telegram message carries, if any. An album numbers its files so their names stay distinct. */
+/**
+ * The file one Telegram message carries, if any. An album numbers its files so their names stay distinct. Screen
+ * recordings, round videos, and GIFs travel as files, like photos; only voice and audio are transcribed.
+ */
 function messageFile(message: any, position?: number): MediaFile | undefined {
-  const attachment = message.voice ?? message.audio ?? message.document ?? message.photo?.at(-1);
+  const attachment = message.voice ?? message.audio ?? message.video ?? message.video_note ?? message.animation ?? message.document ?? message.photo?.at(-1);
   if (!attachment) return undefined;
   const numbered = (name: string, extension = ""): string => position ? `${name}-${position}${extension}` : `${name}${extension}`;
-  return { fileId: attachment.file_id, voice: !!(message.voice || message.audio),
-    fileName: attachment.file_name ?? (message.photo ? numbered("photo", ".jpg") : message.document ? numbered("attachment") : numbered("voice", ".ogg")) };
+  const fallback = message.photo ? numbered("photo", ".jpg") : message.video ? numbered("video", ".mp4")
+    : message.video_note ? numbered("video-note", ".mp4") : message.animation ? numbered("animation", ".mp4")
+    : message.document ? numbered("attachment") : numbered("voice", ".ogg");
+  return { fileId: attachment.file_id, voice: !!(message.voice || message.audio), fileName: attachment.file_name ?? fallback };
 }
 
 type AlbumIntake =
@@ -147,10 +152,10 @@ export class CloudCommands {
     }
     const files = messages.flatMap((m, i) => messageFile(m, messages.length > 1 ? i + 1 : undefined) ?? []);
     const captions = messages.map(m => String(m.text ?? m.caption ?? "").trim()).filter(Boolean);
-    // Video and its kin are not carried yet. Saying so beats dropping part of an album in silence.
+    // Anything an album carries that is not a file is said, never dropped in silence.
     const skipped = msg.media_group_id ? messages.filter(m => !messageFile(m)).length : 0;
     if (!callback && !captions.length && !files.length) {
-      if (skipped) enqueueText(this.store, `${row.id}:reply`, chatId, `Telegram sent ${skipped === 1 ? "a file" : `${skipped} files`} of a type I cannot take yet. Video is not supported.`,
+      if (skipped) enqueueText(this.store, `${row.id}:reply`, chatId, `Telegram sent ${skipped === 1 ? "an item" : `${skipped} items`} I cannot take yet. Send photos, videos, files, or voice notes.`,
         { threadId, priority: 0, silent: true });
       return;
     }

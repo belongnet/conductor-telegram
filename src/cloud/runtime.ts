@@ -4,6 +4,7 @@ import { chmodSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { getDb } from "../store/db.js";
 import { createConductorApiClientFromEnv, ConductorApiError } from "../integrations/conductor-api.js";
+import { ConductorMcpClient, conductorMcpConfigFromEnv } from "../integrations/conductor-mcp.js";
 import { GatewayStore } from "./store.js";
 import { FileBridge, startBridge } from "./bridge.js";
 import { CloudEngine, DEFAULT_PROVIDERS, type Provider } from "./engine.js";
@@ -105,7 +106,14 @@ export async function startCloudGateway(): Promise<void> {
   const reviewAgent = process.env.TELEGRAM_REVIEW_AGENT_TYPE;
   if (reviewAgent && !enabled.includes(reviewAgent)) throw new Error("TELEGRAM_REVIEW_AGENT_TYPE must name an enabled cloud provider");
   const engine = new CloudEngine(store, fencedApi, bridge, github, [primary, ...DEFAULT_PROVIDERS.filter(p => (p.agent !== primary.agent || p.model !== primary.model) && enabled.includes(p.agent))], process.env.TELEGRAM_CLOUD_REVIEW_POLICY === "native",
-    {agent: reviewAgent as Provider["agent"] | undefined, model: process.env.TELEGRAM_REVIEW_MODEL});
+    {agent: reviewAgent as Provider["agent"] | undefined, model: process.env.TELEGRAM_REVIEW_MODEL},
+    process.env.TELEGRAM_NATIVE_ATTACHMENTS?.trim().toLowerCase() === "off" ? "links" : "native");
+  // Conductor's hosted MCP server answers interactive lookups. It must prove it serves the identity the API reported,
+  // on every connection, before anything it says is shown.
+  const mcpConfig = conductorMcpConfigFromEnv(process.env);
+  const mcp = mcpConfig ? new ConductorMcpClient(mcpConfig, { expectedIdentity: () => ({ userId: identity.userId,
+    organizationId: identity.organizationId ?? null, workspaceId: identity.workspaceId ?? null }) }) : null;
+  engine.useHostedMcp(mcp);
   restoreLegacyOperations(engine);
   const commands = new CloudCommands(store, engine, call, ownerChatId, process.env.OWNER_USER_ID, syncChatId, syncInput as "all" | "commands");
   const sync = syncChatId ? new CloudWorkspaceSync(engine, syncChatId) : undefined;
@@ -158,6 +166,7 @@ export async function startCloudGateway(): Promise<void> {
   } finally {
     abort.abort(); server.close();
     await Promise.all([poller.settled(), sync?.settled(), ...Object.values(dispatchers).map(worker => worker.settled())]);
+    await mcp?.close();
     // Leave the lease to expire: outstanding upstream calls can still be settling.
   }
 }
