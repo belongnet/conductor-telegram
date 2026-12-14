@@ -32,8 +32,13 @@ export interface TelegramJob {
   fallback?: TelegramJob;
   /** A temporary message, such as a progress draft, is dropped rather than delivered late. */
   expiresAt?: number;
-  /** The rest of a fallback that takes more than one message, queued behind it when it is used. */
-  followUps?: TelegramJob[];
+  /** A progress draft's turn and words: if Telegram refuses the draft, the update goes out as the turn's progress message. */
+  progress?: { turnKey: string; text: string };
+  /**
+   * The first part of the long reply this part belongs to. Every part is queued with the reply, right behind it, so a
+   * fallback keeps them in order; a part is not sent when the reply went out whole as one rich message.
+   */
+  partOf?: string;
   /**
    * A refresh nobody asked for, such as a live dashboard's. When its card is gone it is dropped rather than posted
    * again as a new message, and the card is marked so nothing refreshes it again.
@@ -104,6 +109,25 @@ export function enqueueTelegram(store: GatewayStore, id: string, job: TelegramJo
   store.enqueue("telegram", conversation, job, id, priority);
 }
 
+/**
+ * The queue row for the next run of a topic operation that can happen again, such as opening a restored workspace's
+ * topic or closing it on a second archive. A finished row is history, so the next run takes the next row; a row not
+ * yet finished is the same run, so asking again adds nothing.
+ */
+export function nextRowId(store: GatewayStore, base: string): string {
+  const generation = store.get<number>(`generation:${base}`) ?? 0;
+  const current = generation ? `${base}:${generation}` : base;
+  if (store.row(current)?.state !== "done") return current;
+  store.set(`generation:${base}`, generation + 1);
+  return `${base}:${generation + 1}`;
+}
+
+/** The latest row of a topic operation that can happen again. */
+export function latestRowId(store: GatewayStore, base: string): string {
+  const generation = store.get<number>(`generation:${base}`) ?? 0;
+  return generation ? `${base}:${generation}` : base;
+}
+
 /** A forum workspace whose own topic is still being opened has no thread id yet, and neither does General. */
 export function topicOpening(store: GatewayStore, workspaceId: string, threadId: number | null | undefined): boolean {
   return !!store.get(`topic-required:${workspaceId}`) && !threadId;
@@ -136,7 +160,7 @@ export function richReplyJob(store: GatewayStore, chatId: string, markdown: stri
     method: "sendRichMessage",
     feature: "rich",
     payload: { ...payload, chat_id: chatId, rich_message: { markdown }, ...(lastMarkup ? { reply_markup: lastMarkup } : {}) },
-    fallback: { ...first, ...(rest.length ? { followUps: rest } : {}) },
+    fallback: first,
   };
 }
 
@@ -167,8 +191,9 @@ export function enqueueText(store: GatewayStore, id: string, chatId: string, tex
   }));
   // Rich replies are switched on by the runtime, so a gateway that has not opted in sends exactly what it always did.
   const rich = options.markdown && options.rich !== false && store.get<boolean>("telegram-rich-replies") ? richReplyJob(store, chatId, text, parts) : undefined;
-  if (rich) { enqueueTelegram(store, `${id}:0`, rich, options.priority); return; }
-  parts.forEach((job, i) => enqueueTelegram(store, `${id}:${i}`, job, options.priority));
+  // A rich reply's other parts wait right behind it under the ids plain delivery uses, so a fallback keeps every part in
+  // order and in one piece, and queueing the same reply again, rich or not, adds nothing.
+  parts.forEach((job, i) => enqueueTelegram(store, `${id}:${i}`, i === 0 ? rich ?? job : rich ? { ...job, partOf: `${id}:0` } : job, options.priority));
 }
 
 /**
@@ -220,7 +245,7 @@ function enqueueDraft(store: GatewayStore, id: string, turnKey: string, chatId: 
       method: "sendRichMessageDraft", feature: "draft", expiresAt: Date.now() + DRAFT_TTL_MS,
       payload: { chat_id: Number(chatId), draft_id: draftId, rich_message: { markdown: text },
         ...(options.threadId ? { message_thread_id: options.threadId } : {}) },
-      workspaceId: options.workspaceId, sessionId: options.sessionId,
+      workspaceId: options.workspaceId, sessionId: options.sessionId, progress: { turnKey, text },
     } satisfies TelegramJob, id, 10);
   })();
 }
@@ -230,13 +255,20 @@ export function enqueueProgress(store: GatewayStore, id: string, turnKey: string
   options: {workspaceId: string; sessionId: string; threadId?: number | null}): void {
   text = telegramReplyText(text);
   if (!text) return;
-  if (/^[1-9]\d*$/.test(chatId) && store.get<boolean>("telegram-progress-drafts") && telegramFeatureAvailable(store, "draft")
-    && telegramFeatureAvailable(store, "rich") && text.length <= RICH_TEXT_LIMIT) {
+  const chunks = markdownToTelegramChunks(text);
+  // A short update in a private chat is a draft, unless this turn already fell back to a progress message, which then
+  // keeps the rest of the turn. Long progress reports remain complete, as messages.
+  if (chunks.length === 1 && /^[1-9]\d*$/.test(chatId) && store.get<boolean>("telegram-progress-drafts") && telegramFeatureAvailable(store, "draft")
+    && telegramFeatureAvailable(store, "rich") && !store.get(`telegram-progress:${turnKey}`)) {
     enqueueDraft(store, `${id}:draft`, turnKey, chatId, text, options);
     return;
   }
-  const chunks = markdownToTelegramChunks(text);
-  // Long progress reports remain complete, using the normal multi-message path.
+  progressMessage(store, id, turnKey, chatId, text, chunks, options);
+}
+
+/** The turn's quiet progress message, edited as the turn moves on; a long report is sent whole, as messages. */
+function progressMessage(store: GatewayStore, id: string, turnKey: string, chatId: string, text: string, chunks: string[],
+  options: {workspaceId: string; sessionId: string; threadId?: number | null}): void {
   if (chunks.length !== 1) { enqueueText(store, id, chatId, text, {...options, markdown: true, silent: true, rich: false}); return; }
   store.db.transaction(() => {
     const key = `telegram-progress:${turnKey}`;
@@ -271,11 +303,13 @@ export class TelegramDelivery {
     if (!row) { this.store.set("delivery-last-success", now); return; }
     const job = JSON.parse(row.payload) as TelegramJob;
     if (job.expiresAt && now > job.expiresAt) { this.store.finish(row.id, { suppressed: "Expired before delivery" }); return; }
-    if (job.feature && !telegramFeatureAvailable(this.store, job.feature, now)) {
-      if (job.fallback) this.substitute(row, job.fallback, `Telegram ${job.feature} unavailable`);
-      else this.store.finish(row.id, { suppressed: `Telegram ${job.feature} unavailable` });
-      return;
+    if (job.partOf) {
+      const head = this.store.row(job.partOf);
+      if (head?.state === "done" && (JSON.parse(head.payload) as TelegramJob).method === "sendRichMessage") {
+        this.store.finish(row.id, { suppressed: "Sent in the rich message" }); return;
+      }
     }
+    if (job.feature && !telegramFeatureAvailable(this.store, job.feature, now)) { this.unsupported(row, job, `Telegram ${job.feature} unavailable`); return; }
     const chatKey = `telegram-chat-after:${job.payload.chat_id}`;
     const wait = (this.store.get<number>(chatKey) ?? 0) - now;
     if (wait > 0) { this.store.retry(row.id, "paced", wait); return; }
@@ -348,7 +382,7 @@ export class TelegramDelivery {
         if (result?.message_thread_id && job.method === "createForumTopic" && job.workspaceId) {
           updateWorkspaceThreadId(job.workspaceId, result.message_thread_id);
           // The workspace can be retired while its topic creation is in flight. Close what nobody will use.
-          if (getWorkspace(job.workspaceId)?.archivedAt) enqueueTelegram(this.store, `retire-topic:${job.workspaceId}`, { method: "closeForumTopic",
+          if (getWorkspace(job.workspaceId)?.archivedAt) enqueueTelegram(this.store, nextRowId(this.store, `retire-topic:${job.workspaceId}`), { method: "closeForumTopic",
             workspaceId: job.workspaceId, payload: { chat_id: payload.chat_id, message_thread_id: result.message_thread_id } }, 20);
         }
         this.store.set("delivery-last-success", Date.now());
@@ -386,8 +420,7 @@ export class TelegramDelivery {
       if (job.feature && !topicGone && (MISSING_METHOD.test(failure.description) || (failure.permanent && !/chat not found|bot was blocked|kicked/i.test(failure.description)))) {
         // A missing method is the client's limit and is remembered; any other refusal is this message's alone.
         if (MISSING_METHOD.test(failure.description)) this.store.set(`telegram-unsupported:${job.feature}`, Date.now() + FEATURE_RECHECK_MS);
-        if (job.fallback) this.substitute(row, job.fallback, failure.description);
-        else this.store.finish(row.id, { suppressed: failure.description });
+        this.unsupported(row, job, failure.description);
         return;
       }
       // The card was deleted or cannot be edited; its state still has to reach the topic.
@@ -424,14 +457,24 @@ export class TelegramDelivery {
     }
   }
 
+  /** What a job Telegram cannot take becomes: its fallback, the turn's progress message for a draft, or nothing. */
+  private unsupported(row: QueueRow, job: TelegramJob, reason: string): void {
+    if (job.fallback) { this.substitute(row, job.fallback, reason); return; }
+    const progress = job.progress;
+    this.store.db.transaction(() => {
+      if (progress && job.workspaceId && job.sessionId) {
+        progressMessage(this.store, `${row.id}:message`, progress.turnKey, String(job.payload.chat_id), progress.text, markdownToTelegramChunks(progress.text),
+          { workspaceId: job.workspaceId, sessionId: job.sessionId, threadId: job.payload.message_thread_id });
+      }
+      this.store.finish(row.id, { suppressed: reason });
+    })();
+  }
+
   /** Rewrite the durable row to its fallback, so a restart delivers what Telegram can take. */
   private substitute(row: QueueRow, fallback: TelegramJob, reason: string): void {
     this.store.assertWriter?.();
-    const { followUps, ...first } = fallback;
     this.store.db.transaction(() => {
-      this.store.db.prepare("UPDATE gateway_queue SET payload=? WHERE id=?").run(JSON.stringify(first), row.id);
-      // Later rows of the same lane are delivered after this one, so the parts keep their order.
-      followUps?.forEach((job, i) => this.store.enqueue("telegram", row.conversation, job, `${row.id}:part:${i + 1}`, row.priority));
+      this.store.db.prepare("UPDATE gateway_queue SET payload=? WHERE id=?").run(JSON.stringify(fallback), row.id);
       this.store.retry(row.id, reason, 0);
     })();
   }

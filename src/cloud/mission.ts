@@ -15,7 +15,7 @@ import { threadLabel } from "./names.js";
 import { nativeSessionProvider } from "./messages.js";
 import { repositoryRemoteIdentity } from "../lanes/repository-identity.js";
 import { ConductorApiError, type ConductorApiProject, type ConductorApiSession } from "../integrations/conductor-api.js";
-import { escHtml, markdownToTelegramChunks, telegramReplyText } from "../bot/format.js";
+import { markdownToTelegramChunks, telegramReplyText } from "../bot/format.js";
 import { answerDecision, getAllWorkspacesForChat, getDecision, getWorkspace } from "../store/queries.js";
 import type { Workspace } from "../types/index.js";
 
@@ -73,6 +73,8 @@ export interface MissionContext {
   sessionId?: string;
   telegramMessageId?: string;
   seq?: number;
+  /** Set when the request was refused and changed nothing, so a button pressed for it can be used again. */
+  refused?: boolean;
 }
 
 export interface MissionAccess {
@@ -135,9 +137,17 @@ export class MissionControl {
     this.interactions = new Interactions<MissionAction>(store, now);
   }
 
-  /** The chats whose workspaces Mission Control shows and controls. */
+  /** The chats Mission Control serves. */
   chats(): string[] {
     return [...new Set([this.access.ownerChatId, this.access.syncChatId].filter((chat): chat is string => !!chat))];
+  }
+
+  /**
+   * The chats whose workspaces a view in this chat shows and controls. The owner's private chat is headquarters and
+   * sees all of the gateway's work; any other chat, such as a synced forum others can read, sees only its own.
+   */
+  visibleChats(chatId: string): string[] {
+    return isPrivate(chatId) && chatId === this.access.ownerChatId ? this.chats() : this.chats().filter((chat) => chat === chatId);
   }
 
   /** Only the owner, and only in the chats this gateway serves. A private owner chat admits exactly its own user. */
@@ -152,6 +162,18 @@ export class MissionControl {
   /** A Mission Control button. Answered at once; refused presses change nothing. */
   async interaction(row: QueueRow): Promise<void> {
     const update = JSON.parse(row.payload);
+    // What a widget request opens in the chat, after the widget was answered.
+    if (update.open) {
+      const { action, chatId, userId, rowId } = update.open as { action: MissionAction; chatId: string; userId?: string; rowId: string };
+      if (!this.allowed(chatId, userId)) return;
+      const ctx: MissionContext = { chatId, userId, rowId, via: "widget" };
+      try { await this.run(action, ctx); }
+      catch (error) {
+        if (error instanceof ConductorApiError && error.retryable) throw error;
+        this.problem(ctx, error);
+      }
+      return;
+    }
     const callback = update.callback_query;
     const message = callback?.message;
     const userId = callback?.from?.id === undefined ? undefined : String(callback.from.id);
@@ -170,9 +192,14 @@ export class MissionControl {
       if (error instanceof ConductorApiError && error.retryable) throw error;
       this.problem(ctx, error);
     }
+    if (ctx.refused && interaction.mutation) this.interactions.release(opened.id, row.id);
   }
 
-  /** A request from the dashboard widget. Always answered, within Telegram's 15 seconds or not at all. */
+  /**
+   * A request from the dashboard widget. Always answered, within Telegram's 15 seconds or not at all, from what the
+   * gateway already holds. What it opens in the chat is drawn afterwards by the button workers, so a slow lookup
+   * never costs the deadline or holds up the next widget request.
+   */
   async widget(row: QueueRow): Promise<void> {
     const update = JSON.parse(row.payload);
     const query = update.widget_query ?? update.shared_widget_query;
@@ -183,8 +210,11 @@ export class MissionControl {
     if (!this.allowed(chatId, userId)) return;
     if (this.now() - row.created_at > WIDGET_ANSWER_MS) return;
     let answer: string;
-    try { answer = await this.widgetAnswer(String(query.data ?? ""), { chatId: chatId!, userId, rowId: row.id, via: "widget" }); }
-    catch (error) {
+    try {
+      const reply = this.widgetAnswer(String(query.data ?? ""), { chatId: chatId!, userId, rowId: row.id, via: "widget" });
+      answer = reply.answer;
+      if (reply.open) this.store.enqueue("interaction", `widget-open:${row.id}`, { open: { action: reply.open, chatId, userId, rowId: row.id } }, `${row.id}:open`, 0);
+    } catch (error) {
       this.store.set("mission-widget-error", { at: this.now(), message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
       answer = JSON.stringify({ e: "That did not work. Try again." });
     }
@@ -245,7 +275,7 @@ export class MissionControl {
    * targeted, or names a section that does not exist: the message is then ordinary work, handled as before.
    */
   async intent(intent: Intent, ctx: MissionContext): Promise<boolean> {
-    const live = ctx.target ? this.workspace(ctx.target.id) : undefined;
+    const live = ctx.target ? this.workspace(ctx, ctx.target.id) : undefined;
     const ws = live && this.store.binding(live.id) ? live : undefined;
     let action: MissionAction | undefined;
     switch (intent.kind) {
@@ -263,11 +293,10 @@ export class MissionControl {
       case "stop": case "sleep": case "archive": if (ws) action = { k: "life", w: ws.id, op: intent.kind }; break;
       case "move": {
         if (!ws) break;
-        // "Move this into Backend" is a section move only where Backend is a section; "move this into utils.ts" is work.
-        if (!intent.explicit) {
-          const sections = await this.engine.reads.sections().catch(() => []);
-          if (!sections.some((section) => section.name.trim().toLowerCase() === intent.section.toLowerCase())) break;
-        }
+        // "Move this into Backend" is a section move only where Backend is a section. "Move this into utils.ts" and
+        // "move this to the FAQ section" of a document are work for the agent; /sections new creates a section.
+        const sections = await this.engine.reads.sections().catch(() => []);
+        if (!sections.some((section) => section.name.trim().toLowerCase() === intent.section.toLowerCase())) break;
         action = { k: "move", w: ws.id, name: intent.section.slice(0, 60) };
         break;
       }
@@ -339,10 +368,11 @@ export class MissionControl {
    */
   tick(): void {
     const now = this.now();
-    let built: Snapshot | undefined;
-    const snapshot = () => built ??= buildSnapshot(this.store, this.chats(), now);
-    this.controlCards(now, snapshot);
+    const built = new Map<string, Snapshot>();
+    const snapshotFor = (chat: string) => built.get(chat) ?? built.set(chat, buildSnapshot(this.store, this.visibleChats(chat), now)).get(chat)!;
+    this.controlCards(now, (chat) => snapshotFor(chat));
     for (const chat of this.chats()) {
+      const snapshot = () => snapshotFor(chat);
       const record = this.store.get<HomeRecord>(`home:${chat}`);
       if (!record || record.view !== "home" || now - record.touchedAt > LIVE_FOR_MS || now - record.pushedAt < REFRESH_EVERY_MS) continue;
       const anchor = this.store.row(record.anchorId);
@@ -372,7 +402,7 @@ export class MissionControl {
 
   private home(ctx: MissionContext, action: { f?: HomeFilter; card?: boolean }): void {
     const now = this.now();
-    const snapshot = buildSnapshot(this.store, this.chats(), now);
+    const snapshot = buildSnapshot(this.store, this.visibleChats(ctx.chatId), now);
     const record = this.store.get<HomeRecord>(`home:${ctx.chatId}`);
     if (ctx.cardId && !action.card) {
       const surface = { cardId: ctx.cardId, inPlace: true };
@@ -439,7 +469,7 @@ export class MissionControl {
   }
 
   private inbox(ctx: MissionContext): void {
-    const snapshot = buildSnapshot(this.store, this.chats(), this.now());
+    const snapshot = buildSnapshot(this.store, this.visibleChats(ctx.chatId), this.now());
     const surface = this.surface(ctx);
     const b = (text: string, action: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) => this.button(ctx, surface.cardId, text, action, options);
     const doc = new Doc().title("Inbox", snapshot.attention.length ? `${snapshot.attention.length} waiting` : "clear");
@@ -459,7 +489,7 @@ export class MissionControl {
   private activity(ctx: MissionContext, hours: number): void {
     const now = this.now();
     const surface = this.surface(ctx);
-    const visible = new Map(this.cloudWorkspaces(true).map((ws) => [ws.id, ws]));
+    const visible = new Map(this.cloudWorkspaces(ctx, true).map((ws) => [ws.id, ws]));
     const entries = activitySince(this.store, now - hours * 3600_000, { workspaceIds: [...visible.keys()], limit: 1000 });
     const doc = new Doc().title("Activity", `last ${hoursLabel(hours)}`);
     const count = (kinds: ActivityEntry["kind"][]) => entries.filter((entry) => kinds.includes(entry.kind)).length;
@@ -503,7 +533,7 @@ export class MissionControl {
     let rows: Row[] = [];
     let note: string | undefined;
     if (filter === "archived") {
-      rows = this.archivedWorkspaces().filter((ws) => matches(ws.conductorWorkspaceName ?? ws.name)).map((ws) => ({
+      rows = this.archivedWorkspaces(ctx).filter((ws) => matches(ws.conductorWorkspaceName ?? ws.name)).map((ws) => ({
         label: ws.conductorWorkspaceName ?? ws.name, detail: `archived ${age(Date.parse(ws.archivedAt ?? "") || undefined, this.now())} ago`,
         action: { k: "life", w: ws.id, op: "restore" }, mutation: true, verb: "Restore" }));
     } else if (filter === "conductor") {
@@ -521,7 +551,7 @@ export class MissionControl {
         note = "Conductor did not answer, so only workspaces followed here are listed.";
       }
     } else {
-      rows = this.cloudWorkspaces().map((ws) => workItem(this.store, ws)).filter((item) => matches(item.name))
+      rows = this.cloudWorkspaces(ctx).map((ws) => workItem(this.store, ws)).filter((item) => matches(item.name))
         .sort((a, c) => rank(a) - rank(c) || (c.pulseAt ?? c.since ?? 0) - (a.pulseAt ?? a.since ?? 0))
         .map((item) => ({ label: item.name, detail: [statusWord(item.status, !!this.store.get(`sleeping:${item.trackedId}`)), item.model].filter(Boolean).join(" · "),
           action: { k: "card", w: item.trackedId } }));
@@ -547,9 +577,9 @@ export class MissionControl {
 
   private workspaceCard(ctx: MissionContext, trackedId: string): void {
     const surface = this.surface(ctx);
-    const ws = this.workspace(trackedId, true);
+    const ws = this.workspace(ctx, trackedId, true);
     if (!ws) { this.gone(ctx, surface); return; }
-    const attention = buildSnapshot(this.store, this.chats(), this.now()).attention.filter((entry) => entry.trackedId === ws.id);
+    const attention = buildSnapshot(this.store, this.visibleChats(ctx.chatId), this.now()).attention.filter((entry) => entry.trackedId === ws.id);
     const control = !!this.store.get<string>(`control-anchor:${surface.cardId}`);
     this.draw(ctx, surface, this.renderWorkspace(ctx, surface, ws, attention, control), { view: "card" });
   }
@@ -576,7 +606,7 @@ export class MissionControl {
     } else if (binding) {
       keyboard.push([b("Preview", { k: "preview", w: ws.id }), b("Latest reply", { k: "latest", w: ws.id })]);
       keyboard.push([b("Threads", { k: "threads", w: ws.id }), b("New agent", { k: "new", w: ws.id })]);
-      keyboard.push([b("Review", { k: "review", w: ws.id }), b("More ›", { k: "more", w: ws.id })]);
+      keyboard.push([b("Review", { k: "review", w: ws.id }, { mutation: true }), b("More ›", { k: "more", w: ws.id })]);
       keyboard.push(stopped || sleeping
         ? [b("Resume", { k: "life", w: ws.id, op: "resume" }, { style: "success", mutation: true })]
         : [b("Cancel turn", { k: "life", w: ws.id, op: "cancel" }, { style: "danger" }), b("Stop all", { k: "life", w: ws.id, op: "stop" }, { style: "danger" })]);
@@ -595,10 +625,10 @@ export class MissionControl {
    * A workspace topic opened for new work gets its control card, and the card keeps up with the workspace: its state,
    * model and latest progress, rewritten in place, silently, at most every half minute.
    */
-  private controlCards(now: number, snapshot: () => Snapshot): void {
+  private controlCards(now: number, snapshot: (chat: string) => Snapshot): void {
     const due = this.store.db.prepare("SELECT key,value FROM gateway_state WHERE key LIKE 'control-card-due:%'").all() as Array<{ key: string; value: string }>;
     for (const { key, value } of due) {
-      const ws = this.workspace(key.slice("control-card-due:".length));
+      const ws = this.known(key.slice("control-card-due:".length));
       if (!ws || now - Number(JSON.parse(value)) > 24 * 3600_000) { this.store.clear(key); continue; }
       if (!ws.telegramThreadId) continue; // Its topic is still being opened.
       const cardId = `control:${ws.id}`;
@@ -606,7 +636,7 @@ export class MissionControl {
       this.store.db.transaction(() => {
         this.store.set(`control-anchor:${cardId}`, ws.id);
         const surface = { cardId, inPlace: false };
-        const attention = snapshot().attention.filter((entry) => entry.trackedId === ws.id);
+        const attention = snapshot(ws.telegramChatId).attention.filter((entry) => entry.trackedId === ws.id);
         enqueueCard(this.store, cardId, ws.telegramChatId, this.renderWorkspace(ctx, surface, ws, attention, true),
           { threadId: ws.telegramThreadId, workspaceId: ws.id, silent: true, priority: 20 });
         this.store.set(`control-card:${ws.id}`, { anchorId: cardId, view: "card", sig: workspaceSignature(this.store, ws, attention), pushedAt: now });
@@ -616,10 +646,10 @@ export class MissionControl {
     const cards = this.store.db.prepare("SELECT key,value FROM gateway_state WHERE key LIKE 'control-card:%'").all() as Array<{ key: string; value: string }>;
     for (const { key, value } of cards) {
       const record = JSON.parse(value) as { anchorId: string; view: "card" | "away"; sig: string; pushedAt: number };
-      const ws = this.workspace(key.slice("control-card:".length));
+      const ws = this.known(key.slice("control-card:".length));
       if (!ws) { this.store.clear(key); this.store.clear(`control-anchor:${record.anchorId}`); continue; }
       if (record.view !== "card" || now - record.pushedAt < 30_000 || this.store.row(record.anchorId)?.state !== "done" || this.store.get(`telegram-gone:${record.anchorId}`)) continue;
-      const attention = snapshot().attention.filter((entry) => entry.trackedId === ws.id);
+      const attention = snapshot(ws.telegramChatId).attention.filter((entry) => entry.trackedId === ws.id);
       const sig = workspaceSignature(this.store, ws, attention);
       if (sig === record.sig) continue;
       const id = `control-live:${ws.id}:${now}`;
@@ -632,7 +662,7 @@ export class MissionControl {
 
   private async more(ctx: MissionContext, trackedId: string): Promise<void> {
     const surface = this.surface(ctx);
-    const ws = this.workspace(trackedId);
+    const ws = this.workspace(ctx, trackedId);
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws || !binding) { this.gone(ctx, surface); return; }
     const remote = await this.engine.reads.workspace(binding.workspaceId).catch(() => undefined);
@@ -654,7 +684,7 @@ export class MissionControl {
   private decision(ctx: MissionContext, decisionId: number): void {
     const surface = this.surface(ctx);
     const decision = getDecision(decisionId);
-    const ws = decision ? this.workspace(decision.workspaceId, true) : undefined;
+    const ws = decision ? this.workspace(ctx, decision.workspaceId, true) : undefined;
     if (!decision || !ws) { this.gone(ctx, surface, "That question is no longer here."); return; }
     const name = ws.conductorWorkspaceName ?? ws.name;
     const doc = new Doc().title("Question", name).quote(decision.question);
@@ -672,15 +702,15 @@ export class MissionControl {
   }
 
   private answerDecision(ctx: MissionContext, decisionId: number, option: number): void {
-    const { result } = this.recordAnswer(decisionId, option);
+    const { result } = this.recordAnswer(ctx, decisionId, option);
     if (result === "gone") { this.gone(ctx, this.surface(ctx), "That question is no longer here."); return; }
     this.decision(ctx, decisionId);
   }
 
   /** Records a tapped answer once. An answer already given stands. */
-  private recordAnswer(decisionId: number, option: number): { result: "answered" | "already" | "gone"; choice?: string } {
+  private recordAnswer(ctx: { chatId: string }, decisionId: number, option: number): { result: "answered" | "already" | "gone"; choice?: string } {
     const decision = getDecision(decisionId);
-    if (!decision || !this.workspace(decision.workspaceId)) return { result: "gone" };
+    if (!decision || !this.workspace(ctx, decision.workspaceId)) return { result: "gone" };
     if (decision.answeredAt) return { result: "already", choice: decision.answer ?? undefined };
     const choice = decisionOptions(decision)[option];
     if (choice === undefined) return { result: "gone" };
@@ -689,15 +719,16 @@ export class MissionControl {
   }
 
   private async latest(ctx: MissionContext, trackedId: string): Promise<void> {
-    const ws = this.workspace(trackedId, true);
+    const ws = this.workspace(ctx, trackedId, true);
     if (!ws) { this.gone(ctx, this.surface(ctx, true, "latest")); return; }
     const latest = this.store.get<{ at: number; text: string; label?: string }>(`latest-reply:${ws.id}`);
     const name = ws.conductorWorkspaceName ?? ws.name;
     const text = latest ? telegramReplyText(latest.text) : "";
     const when = latest ? ` · ${age(latest.at, this.now())} ago` : "";
+    // The heading is part of the Markdown, so the text version is cut where Telegram counts, with every tag closed.
+    const markdown = `**Latest reply · ${clipText(name, 80).replace(/[*_`[\]]/g, "")}**${when}\n\n${text}`;
     const card: Card = text
-      ? { markdown: `**Latest reply · ${name.replace(/[*_`[\]]/g, "")}**${when}\n\n${text}`.slice(0, 30_000),
-        html: `<b>Latest reply · ${escHtml(name)}</b>${escHtml(when)}\n\n${markdownToTelegramChunks(text)[0] ?? ""}`.slice(0, 4000) }
+      ? { markdown: markdown.slice(0, 30_000), html: markdownToTelegramChunks(markdown)[0] ?? "" }
       : new Doc().title("Latest reply", name).p({ m: "No reply from this workspace yet." }).card();
     // A lookup in a group is shown only to the owner, where Telegram can; anywhere else it is a message of its own.
     if (await this.ephemeral(ctx, card)) return;
@@ -707,7 +738,7 @@ export class MissionControl {
 
   private async threads(ctx: MissionContext, trackedId: string, archived: boolean): Promise<void> {
     const surface = this.surface(ctx);
-    const ws = this.workspace(trackedId);
+    const ws = this.workspace(ctx, trackedId);
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws || !binding) { this.gone(ctx, surface); return; }
     const sessions = archived ? (await this.engine.reads.sessions(binding.workspaceId, { includeArchived: true })).filter((s) => s.archivedAt)
@@ -733,7 +764,7 @@ export class MissionControl {
   }
 
   private async thread(ctx: MissionContext, action: { w: string; s: string; op: "select" | "archive" | "reopen"; go?: boolean }): Promise<void> {
-    const ws = this.workspace(action.w);
+    const ws = this.workspace(ctx, action.w);
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws || !binding) { this.gone(ctx, this.surface(ctx)); return; }
     const session = await this.engine.reads.session(action.s);
@@ -776,7 +807,7 @@ export class MissionControl {
   private async wizard(ctx: MissionContext, action: { p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }): Promise<void> {
     const surface = this.surface(ctx);
     const b = (text: string, next: MissionAction, options: { style?: Button["style"] } = {}) => this.button(ctx, surface.cardId, text, next, options);
-    const ws = action.w ? this.workspace(action.w) : undefined;
+    const ws = action.w ? this.workspace(ctx, action.w) : undefined;
     if (action.w && (!ws || !this.store.binding(ws.id))) { this.gone(ctx, surface); return; }
     const projects = await this.engine.catalog.projects();
     const project = action.p ? projects.find((p) => p.id === action.p) : ws ? projects.find((p) => p.id === this.store.binding(ws.id)!.projectId) : undefined;
@@ -784,7 +815,7 @@ export class MissionControl {
     const doc = new Doc().title(title);
     // Step 1: where.
     if (!ws && !project) {
-      const ordered = this.recentProjects(projects);
+      const ordered = this.recentProjects(ctx, projects);
       const page = Math.max(0, action.pg ?? 0);
       const shown = ordered.slice(page * PAGE, page * PAGE + PAGE);
       doc.p("Choose a project.");
@@ -854,18 +885,18 @@ export class MissionControl {
   }
 
   private async lifecycle(ctx: MissionContext, action: { w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string }): Promise<void> {
-    const ws = this.workspace(action.w, action.op === "restore");
+    const ws = this.workspace(ctx, action.w, action.op === "restore");
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws) { this.gone(ctx, this.surface(ctx, true, "life")); return; }
-    if (!binding) { this.say(ctx, "This workspace has no Conductor cloud session to control."); return; }
+    if (!binding) { this.refuse(ctx, "This workspace has no Conductor cloud session to control."); return; }
     const name = ws.conductorWorkspaceName ?? ws.name;
-    if (action.op === "restore" && !ws.archivedAt) { this.say(ctx, `${name} is not archived.`); return; }
-    if (action.op !== "restore" && ws.archivedAt) { this.say(ctx, `${name} is archived. Restore it first.`); return; }
+    if (action.op === "restore" && !ws.archivedAt) { this.refuse(ctx, `${name} is not archived.`); return; }
+    if (action.op !== "restore" && ws.archivedAt) { this.refuse(ctx, `${name} is archived. Restore it first.`); return; }
     if (DISRUPTIVE.has(action.op) && !action.go) {
       if (action.op === "cancel" && action.s) {
         // A named thread: the reply was to its message. Its own name goes in the question.
         const thread = (await this.threadStates(binding.workspaceId)).find((entry) => entry.id === action.s);
-        if (thread && !thread.working) { this.say(ctx, `Nothing is running in ${thread.label}. Nothing was canceled.`); return; }
+        if (thread && !thread.working) { this.refuse(ctx, `Nothing is running in ${thread.label}. Nothing was canceled.`); return; }
         this.confirm(ctx, { k: "life", ...action, go: true }, `Cancel the current turn of ${thread?.label ?? "this thread"} in ${name}? Other agents keep running.`);
         return;
       }
@@ -873,7 +904,7 @@ export class MissionControl {
         // Which agent: one cancel names one thread, and the others keep running.
         const threads = await this.threadStates(binding.workspaceId);
         const working = threads.filter((thread) => thread.working);
-        if (!working.length) { this.say(ctx, `Nothing is running in ${name}. Nothing was canceled.`); return; }
+        if (!working.length) { this.refuse(ctx, `Nothing is running in ${name}. Nothing was canceled.`); return; }
         if (working.length > 1) {
           const surface = this.surface(ctx, true, "confirm");
           const doc = new Doc().title("Cancel which agent?", name).p("Only the turn you pick is canceled. The other agents keep running.");
@@ -907,14 +938,17 @@ export class MissionControl {
       const said = { queued: undefined, busy: "Still settling the last stop. Try again in a moment.",
         "not-stopped": `${name} is not stopped or sleeping. Send it a message to continue.`, archived: `${name} is archived. Restore it first.`,
         missing: "This workspace has no Conductor cloud session to resume." }[result];
-      if (said) enqueueStatus(this.store, `${ctx.rowId}:resume-refused`, { anchorId: statusId, chatId: ctx.chatId, text: said });
+      if (said) {
+        ctx.refused = true;
+        enqueueStatus(this.store, `${ctx.rowId}:resume-refused`, { anchorId: statusId, chatId: ctx.chatId, text: said });
+      }
       return;
     }
     this.engine.queue(id, { type: action.op, trackedId: ws.id, sessionId: action.op === "cancel" ? action.s : undefined, statusId });
   }
 
   private review(ctx: MissionContext, trackedId: string): void {
-    const ws = this.workspace(trackedId);
+    const ws = this.workspace(ctx, trackedId);
     if (!ws || !this.store.binding(ws.id)) { this.gone(ctx, this.surface(ctx, true, "review")); return; }
     const statusId = this.acknowledge(ctx, "Review requested. Finding the pull request.", false);
     this.engine.queue(`${ctx.rowId}:review`, { type: "review", trackedId: ws.id, statusId });
@@ -922,7 +956,7 @@ export class MissionControl {
 
   private async preview(ctx: MissionContext, action: { w: string; port?: number | null }): Promise<void> {
     const surface = this.surface(ctx);
-    const ws = this.workspace(action.w);
+    const ws = this.workspace(ctx, action.w);
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws || !binding) { this.gone(ctx, surface); return; }
     let changed: string | undefined;
@@ -960,7 +994,7 @@ export class MissionControl {
 
   private async sections(ctx: MissionContext, trackedId?: string): Promise<void> {
     const surface = this.surface(ctx);
-    const ws = trackedId ? this.workspace(trackedId) : undefined;
+    const ws = trackedId ? this.workspace(ctx, trackedId) : undefined;
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (trackedId && (!ws || !binding)) { this.gone(ctx, surface); return; }
     const sections = await this.engine.reads.sections();
@@ -987,7 +1021,7 @@ export class MissionControl {
   }
 
   private async move(ctx: MissionContext, action: { w: string; sec?: string | null; name?: string; go?: boolean }): Promise<void> {
-    const ws = this.workspace(action.w);
+    const ws = this.workspace(ctx, action.w);
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws || !binding) { this.gone(ctx, this.surface(ctx)); return; }
     const sections = await this.engine.api.listSections();
@@ -1017,7 +1051,7 @@ export class MissionControl {
 
   private files(ctx: MissionContext, trackedId: string): void {
     const surface = this.surface(ctx);
-    const ws = this.workspace(trackedId);
+    const ws = this.workspace(ctx, trackedId);
     if (!ws) { this.gone(ctx, surface); return; }
     const rows = this.store.db.prepare("SELECT id,name,size,created_at FROM gateway_files WHERE workspace_id=? ORDER BY created_at DESC LIMIT 8")
       .all(ws.id) as Array<{ id: string; name: string; size: number; created_at: number }>;
@@ -1031,7 +1065,7 @@ export class MissionControl {
   }
 
   private file(ctx: MissionContext, trackedId: string, fileId: string): void {
-    const ws = this.workspace(trackedId);
+    const ws = this.workspace(ctx, trackedId);
     const file = ws ? this.engine.bridge.file(fileId, ws.id) : undefined;
     if (!ws || !file) { this.say(ctx, "That file is no longer available."); return; }
     enqueueTelegram(this.store, `${ctx.rowId}:file`, { method: "sendDocument", filePath: file.path,
@@ -1056,20 +1090,20 @@ export class MissionControl {
   private async link(ctx: MissionContext, remoteId: string): Promise<void> {
     const surface = this.surface(ctx);
     const existing = this.store.bindings().find(({ binding }) => binding.workspaceId === remoteId);
-    if (existing && this.workspace(existing.id)) { await this.workspaceCard(ctx, existing.id); return; }
+    if (existing && this.workspace(ctx, existing.id)) { await this.workspaceCard(ctx, existing.id); return; }
     const remote = await this.engine.api.getWorkspace(remoteId);
     const me = this.store.get<string>("conductor-user-id");
-    if (me && remote.creatorId !== me) { this.say(ctx, "Only workspaces you started can be linked here."); return; }
-    if (remote.archivedAt || ["archived", "deleted"].includes(remote.state ?? "")) { this.say(ctx, "That workspace is archived in Conductor."); return; }
+    if (me && remote.creatorId !== me) { this.refuse(ctx, "Only workspaces you started can be linked here."); return; }
+    if (remote.archivedAt || ["archived", "deleted"].includes(remote.state ?? "")) { this.refuse(ctx, "That workspace is archived in Conductor."); return; }
     const identity = repositoryRemoteIdentity(remote.repoUrl ?? "");
     const projects = await this.engine.catalog.projects(true);
     const candidates = projects.filter((p) => identity && repositoryRemoteIdentity(p.gitRemote) === identity && (!remote.projectId || remote.projectId === p.id));
-    if (candidates.length !== 1) { this.say(ctx, "This workspace's repository does not match exactly one Conductor project, so it cannot be linked safely."); return; }
+    if (candidates.length !== 1) { this.refuse(ctx, "This workspace's repository does not match exactly one Conductor project, so it cannot be linked safely."); return; }
     const chatId = this.access.ownerChatId;
     const trackedId = await adoptWorkspace(this.engine, remote, candidates[0], chatId, { synced: false,
       guidance: "Messages you send in its topic, or as replies to its messages, go to its selected thread. /threads chooses another.",
       topic: (id) => this.engine.openTopic(id) });
-    if (!trackedId) { this.say(ctx, "Conductor has not finished creating its first thread yet. Try again in a minute."); return; }
+    if (!trackedId) { this.refuse(ctx, "Conductor has not finished creating its first thread yet. Try again in a minute."); return; }
     recordActivity(this.store, { key: `linked:${remoteId}`, workspaceId: trackedId, kind: "linked" });
     await this.workspaceCard({ ...ctx, cardId: surface.inPlace ? surface.cardId : undefined }, trackedId);
   }
@@ -1105,47 +1139,49 @@ export class MissionControl {
 
   // ── Widget ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  private async widgetAnswer(data: string, ctx: MissionContext): Promise<string> {
+  /** The widget's answer, from what the gateway holds, and what it opens in the chat, if anything. */
+  private widgetAnswer(data: string, ctx: MissionContext): { answer: string; open?: MissionAction } {
     const now = this.now();
     const record = this.store.get<HomeRecord>(`home:${ctx.chatId}`);
     if (record) this.store.set(`home:${ctx.chatId}`, { ...record, touchedAt: now });
-    const snapshot = () => buildSnapshot(this.store, this.chats(), now);
-    if (data === "h") return `{"s":${encodeWidgetState(widgetState(snapshot()), 1018)}}`;
+    const snapshot = () => buildSnapshot(this.store, this.visibleChats(ctx.chatId), now);
+    if (data === "h") return { answer: `{"s":${encodeWidgetState(widgetState(snapshot()), 1018)}}` };
     const filter = data.match(/^f:([rad])$/)?.[1] as HomeFilter | undefined;
     if (filter) {
       const state = widgetState(snapshot(), 40);
-      return encodeList(filter === "r" ? state.r : filter === "a" ? state.a : state.d ?? []);
+      return { answer: encodeList(filter === "r" ? state.r : filter === "a" ? state.a : state.d ?? []) };
     }
+    const opened = JSON.stringify({ ok: "Opened below." });
     const workspace = data.match(/^w:([0-9a-f-]{8,36})$/)?.[1];
     if (workspace) {
-      const ws = resolveWorkspaceRef(this.chats(), workspace);
-      if (!ws) return JSON.stringify({ e: "That workspace is no longer here." });
-      await this.run({ k: "card", w: ws.id }, ctx);
-      return JSON.stringify({ ok: "Opened below." });
+      const ws = resolveWorkspaceRef(this.visibleChats(ctx.chatId), workspace);
+      if (!ws) return { answer: JSON.stringify({ e: "That workspace is no longer here." }) };
+      return { answer: opened, open: { k: "card", w: ws.id } };
     }
     const asked = data.match(/^d:(\d{1,12})$/)?.[1];
     if (asked) {
       const decision = getDecision(Number(asked));
-      const ws = decision ? this.workspace(decision.workspaceId) : undefined;
-      if (!decision || !ws) return JSON.stringify({ e: "That question is no longer here." });
-      if (decision.answeredAt) return JSON.stringify({ ok: `Already answered: ${clipText(decision.answer, 80)}` });
-      return encodeQuestion(decision.id, ws.conductorWorkspaceName ?? ws.name, decision.question, decisionOptions(decision));
+      const ws = decision ? this.workspace(ctx, decision.workspaceId) : undefined;
+      if (!decision || !ws) return { answer: JSON.stringify({ e: "That question is no longer here." }) };
+      if (decision.answeredAt) return { answer: JSON.stringify({ ok: `Already answered: ${clipText(decision.answer, 80)}` }) };
+      return { answer: encodeQuestion(decision.id, ws.conductorWorkspaceName ?? ws.name, decision.question, decisionOptions(decision)) };
     }
     const chosen = data.match(/^o:(\d{1,12}):(\d{1,2})$/);
     if (chosen) {
-      const { result, choice } = this.recordAnswer(Number(chosen[1]), Number(chosen[2]));
-      const text = result === "answered" ? `Answered: ${clipText(choice, 60)}` : result === "already" ? "This question was already answered." : "That question is no longer here.";
-      return `{"ok":${JSON.stringify(text)},"s":${encodeWidgetState(widgetState(snapshot()), 1018 - JSON.stringify(text).length - 12)}}`;
+      const { result, choice } = this.recordAnswer(ctx, Number(chosen[1]), Number(chosen[2]));
+      const text = JSON.stringify(result === "answered" ? `Answered: ${clipText(choice, 60)}` : result === "already" ? "This question was already answered." : "That question is no longer here.");
+      // The budget is in bytes, as Telegram counts it: an answer in another script takes more than its length.
+      return { answer: `{"ok":${text},"s":${encodeWidgetState(widgetState(snapshot()), 1018 - Buffer.byteLength(text) - 12)}}` };
     }
     const open = data.match(/^D:(\d{1,12})$/)?.[1];
-    if (open) { await this.run({ k: "decision", d: Number(open) }, ctx); return JSON.stringify({ ok: "Opened below." }); }
+    if (open) return { answer: opened, open: { k: "decision", d: Number(open) } };
     const routes: Record<string, [MissionAction, string]> = {
       n: [{ k: "new" }, "Choose a project below."], ws: [{ k: "workspaces" }, "Opened below."],
       i: [{ k: "inbox" }, "Opened below."], a: [{ k: "activity" }, "Opened below."],
     };
     const route = routes[data];
-    if (route) { await this.run(route[0], ctx); return JSON.stringify({ ok: route[1] }); }
-    return JSON.stringify({ e: "Unknown request." });
+    if (route) return { answer: JSON.stringify({ ok: route[1] }), open: route[0] };
+    return { answer: JSON.stringify({ e: "Unknown request." }) };
   }
 
   // ── Plumbing ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1181,6 +1217,12 @@ export class MissionControl {
   private say(ctx: MissionContext, text: string): void {
     ctx.seq = (ctx.seq ?? 0) + 1;
     enqueueText(this.store, `${ctx.rowId}:say:${ctx.seq}`, ctx.chatId, text, { threadId: ctx.threadId, priority: 0, silent: true });
+  }
+
+  /** Says why nothing was done. A button whose press is refused like this still works once the state allows it. */
+  private refuse(ctx: MissionContext, text: string): void {
+    ctx.refused = true;
+    this.say(ctx, text);
   }
 
   /**
@@ -1238,31 +1280,38 @@ export class MissionControl {
   }
 
   /** A workspace this gateway serves, still live unless an archived one is acceptable here. */
-  private workspace(trackedId: string, archivedToo = false): Workspace | undefined {
+  /** A workspace this chat may see and control. */
+  private workspace(ctx: { chatId: string }, trackedId: string, archivedToo = false): Workspace | undefined {
+    const ws = this.known(trackedId, archivedToo);
+    return ws && this.visibleChats(ctx.chatId).includes(ws.telegramChatId) ? ws : undefined;
+  }
+
+  /** A workspace in any chat this gateway serves, for upkeep that writes only into the workspace's own chat. */
+  private known(trackedId: string, archivedToo = false): Workspace | undefined {
     const ws = getWorkspace(trackedId);
     if (!ws || !this.chats().includes(ws.telegramChatId) || (ws.archivedAt && !archivedToo)) return undefined;
     return ws;
   }
 
   /** The cloud workspaces followed here; preserved local history is not Mission Control's to show. */
-  private cloudWorkspaces(includeArchived = false): Workspace[] {
-    const live = this.chats().flatMap((chat) => getAllWorkspacesForChat(chat, -1));
-    const all = includeArchived ? [...live, ...this.archivedWorkspaces()] : live;
+  private cloudWorkspaces(ctx: { chatId: string }, includeArchived = false): Workspace[] {
+    const live = this.visibleChats(ctx.chatId).flatMap((chat) => getAllWorkspacesForChat(chat, -1));
+    const all = includeArchived ? [...live, ...this.archivedWorkspaces(ctx)] : live;
     return [...new Map(all.map((ws) => [ws.id, ws])).values()]
       .filter((ws) => !!this.store.binding(ws.id) || ws.repoPath.startsWith("conductor-project:"));
   }
 
-  private archivedWorkspaces(limit = 50): Workspace[] {
-    const chats = this.chats();
+  private archivedWorkspaces(ctx: { chatId: string }, limit = 50): Workspace[] {
+    const chats = this.visibleChats(ctx.chatId);
     const rows = this.store.db.prepare(`SELECT id FROM workspaces WHERE archived_at IS NOT NULL AND telegram_chat_id IN (${chats.map(() => "?").join(",")})
       ORDER BY archived_at DESC LIMIT ?`).all(...chats, limit) as Array<{ id: string }>;
     return rows.map((row) => getWorkspace(row.id)).filter((ws): ws is Workspace => !!ws && !!this.store.binding(ws.id));
   }
 
   /** Projects in the order the owner last used them, then the rest by name. */
-  private recentProjects(projects: ConductorApiProject[]): ConductorApiProject[] {
+  private recentProjects(ctx: { chatId: string }, projects: ConductorApiProject[]): ConductorApiProject[] {
     const order: string[] = [];
-    for (const ws of this.cloudWorkspaces(true).sort((a, b) => b.createdAt.localeCompare(a.createdAt))) {
+    for (const ws of this.cloudWorkspaces(ctx, true).sort((a, b) => b.createdAt.localeCompare(a.createdAt))) {
       const id = this.store.binding(ws.id)?.projectId ?? (ws.repoPath.startsWith("conductor-project:") ? ws.repoPath.slice("conductor-project:".length) : undefined);
       if (id && !order.includes(id)) order.push(id);
     }

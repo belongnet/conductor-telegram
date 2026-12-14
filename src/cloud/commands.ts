@@ -82,6 +82,8 @@ interface MediaJob extends Partial<MediaFile> {
   files?: MediaFile[];
   /** The acknowledgement that serves as this job's status card, so a failure lands on it. */
   statusId?: string;
+  /** A command such as /send said what to do with these files, so a voice note in them is never read as a request. */
+  explicit?: boolean;
 }
 
 function jobFiles(job: MediaJob): MediaFile[] {
@@ -382,14 +384,18 @@ export class CloudCommands {
       } else reply(rows.map(ws => `${ws.name} · ${ws.status}${this.store.binding(ws.id) ? " · cloud" : " · historical"}\n${ws.id}`).join("\n\n") || "No tracked workspaces.");
       return;
     }
+    // The owner's private chat answers for all the gateway's work, as its inbox shows; any other chat for its own.
+    const visible = this.mission.visibleChats(chatId);
     if (command === "decisions") {
-      reply(getPendingDecisionsForChat(chatId, 100).map(d => `${d.id}. ${d.question}\nReply to its original message or use /answer ${d.id} <answer>.`).join("\n\n") || "No pending questions."); return;
+      const pending = visible.flatMap(chat => getPendingDecisionsForChat(chat, 100)).sort((a, b) => a.id - b.id).slice(0, 100);
+      reply(pending.map(d => `${d.id}. ${d.question}\nReply to its original message or use /answer ${d.id} <answer>.`).join("\n\n") || "No pending questions."); return;
     }
     const answerId = command === "answer" ? Number(args.split(/\s+/)[0]) : msg.reply_to_message ? this.store.decisionForMessage(chatId, msg.reply_to_message.message_id) : undefined;
     if (command === "answer" && !(Number.isInteger(answerId) && answerId! > 0)) { reply("Usage: /answer <question number> <answer>. /decisions lists the open questions."); return; }
     if (answerId) {
       const decision = getDecision(answerId);
-      if (decision && getWorkspace(decision.workspaceId)?.telegramChatId === chatId) {
+      const asked = decision ? getWorkspace(decision.workspaceId)?.telegramChatId : undefined;
+      if (decision && asked && (asked === chatId || (command === "answer" && visible.includes(asked)))) {
         const answer = command === "answer" ? args.replace(/^\d+\s*/, "") : raw;
         if (media && !decision.answeredAt) {
           this.store.enqueue("media", `${chatId}:${threadId ?? 0}`, { ...media, chatId, threadId, decisionId: answerId,
@@ -456,7 +462,7 @@ export class CloudCommands {
       if (["send", "rename", "renamethread"].includes(type) && !prompt && !(type === "send" && media)) { reply("Please include a message or name."); return; }
       const action: CloudAction = { type, trackedId: target.id, sessionId, prompt, statusId, telegramMessageId: String(msg.message_id) };
       this.enqueueTurn(reply, ["stop", "archive"].includes(type) ? "Stop requested. Confirming with Conductor." : "Queued for Conductor.",
-        `${row.id}:action`, action, ["send", "review"].includes(type) && media ? { ...media, chatId, threadId } : undefined, row.id); return;
+        `${row.id}:action`, action, ["send", "review"].includes(type) && media ? { ...media, chatId, threadId, explicit: true } : undefined, row.id); return;
     }
     if (command && !["run", "cloud"].includes(command)) { reply(`Unknown command /${command}.\n\n${HELP}`); return; }
 
@@ -837,7 +843,7 @@ export class CloudCommands {
     // A voice note that is a request about the owner's work is answered like the same words typed. Only a note with
     // nothing else in it counts: a caption or a file makes it work for an agent.
     const spoken = transcripts.join(" ").trim();
-    const intent = this.naturalLanguage && spoken && !job.text?.trim() && !(job.action?.prompt ?? "").trim() && !fileIds.length && !job.decisionId &&
+    const intent = this.naturalLanguage && spoken && !job.explicit && !job.text?.trim() && !(job.action?.prompt ?? "").trim() && !fileIds.length && !job.decisionId &&
       (!job.action || job.action.type === "send") ? detectIntent(spoken) : undefined;
     if (intent) {
       const target = job.action ? getWorkspace(job.action.trackedId) : undefined;

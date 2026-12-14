@@ -37,13 +37,14 @@ export interface CardOptions {
 }
 
 const RICH_TEXT_LIMIT = 30_000;
-const HTML_CARD_LIMIT = 4000;
 
 export function cardHtml(card: Card): string {
   if (card.html) return card.html;
   const chunks = markdownToTelegramChunks(card.markdown);
   const first = chunks[0] ?? escHtml(card.markdown);
-  return chunks.length > 1 || first.length > HTML_CARD_LIMIT ? `${first.slice(0, HTML_CARD_LIMIT - 1)}…` : first;
+  // Telegram counts the text the owner reads, not the markup. The first chunk always fits and closes every tag it
+  // opens, so a long card is cut there rather than through a tag or an entity.
+  return chunks.length > 1 ? `${first}\n…` : first;
 }
 
 function markup(keyboard: Keyboard | undefined): Record<string, unknown> {

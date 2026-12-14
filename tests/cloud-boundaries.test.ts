@@ -474,9 +474,11 @@ test("a Conductor rejection clears the router send fence and an uncertain failur
 }));
 
 test("the router's decline names the files it did not keep", () => fixture(async f => {
+  f.router.manage = async () => true;
   f.store.enqueue("route", "router", {text: "these two", chatId: "42", media: {files: [{fileId: "a", fileName: "a.pdf"}, {fileId: "b", fileName: "b.pdf"}]}}, "route-files");
   const row = f.store.row("route-files")!;
   await f.router.route(row);
+  assert.doesNotMatch(f.sends[0].message, /"manage"/, "files are work, so a message with them is never offered as a request");
   f.messages.push({type: "assistant", content: "{\"action\":\"unclear\"}"});
   await f.router.route(row);
   assert.match(JSON.parse(f.store.row("route-files:unclear:0")!.payload).payload.text,
@@ -527,6 +529,7 @@ test("without Mission Control, a routed request about the owner's work is declin
   f.store.enqueue("route", "router", {text: "what's going on", chatId: "42"}, "route-alone");
   const row = f.store.row("route-alone")!;
   await f.router.route(row);
+  assert.doesNotMatch(f.sends[0].message, /"manage"/, "a request about the owner's work is not offered when nothing answers it");
   f.messages.push({type: "assistant", content: JSON.stringify({action: "manage", request: "inbox"})});
   await f.router.route(row);
   assert.ok(f.store.row("route-alone:unclear:0"));

@@ -1691,6 +1691,29 @@ test("attachments fall back to signed links only when Conductor cannot take them
   assert.match(f.messages.at(-1)!.content, /b\.txt \(attachment ID /);
 }));
 
+test("storage that refuses a file, or stays out of reach, sends the message with signed links", () => fixture(async f => {
+  await f.launch();
+  const attempts: string[] = [];
+  f.api.uploadAttachment = async (target: any) => { attempts.push(target.url); throw new ConductorApiError("Attachment upload failed: HTTP 403", 403, false); };
+  f.engine.queue("refused", {type: "send", trackedId: f.ws.id, prompt: "Inspect this", fileIds: [f.bridge.save(f.ws.id, "a.txt", Buffer.from("a"))]});
+  await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  assert.equal(attempts.length, 1, "a refusal is not retried");
+  assert.equal(f.messages.at(-1)!.attachments, undefined);
+  assert.match(f.messages.at(-1)!.content, /a\.txt \(attachment ID [\w-]+\): http:\/\/127\.0\.0\.1\/v1\/attachments\//);
+  assert.equal(f.store.get("native-attachments-unsupported"), undefined, "one refused file does not switch native files off");
+  // Out of reach: a few fresh allocations, then links, rather than holding the message for good.
+  attempts.length = 0;
+  f.api.uploadAttachment = async (target: any) => { attempts.push(target.url); throw new ConductorApiError("Attachment upload failed: fetch failed", null, true); };
+  f.engine.queue("unreachable", {type: "send", trackedId: f.ws.id, prompt: "And this", fileIds: [f.bridge.save(f.ws.id, "b.txt", Buffer.from("b"))]});
+  for (let i = 0; i < 5 && f.store.row("unreachable")?.state !== "done"; i++) {
+    f.store.db.prepare("UPDATE gateway_queue SET available_at=0 WHERE id='unreachable'").run();
+    await processQueue(f.store, ["cloud"], r => f.engine.action(r));
+  }
+  assert.equal(f.store.row("unreachable")?.state, "done");
+  assert.equal(new Set(attempts).size, 3, "each attempt used a fresh allocation, and there were three");
+  assert.match(f.messages.at(-1)!.content, /b\.txt \(attachment ID /);
+}));
+
 test("an interrupted upload is never reused: a retry allocates afresh and the message carries only finished files", () => fixture(async f => {
   await f.launch();
   const fileIds = ["a.png", "b.png"].map(name => f.bridge.save(f.ws.id, name, Buffer.from(name)));

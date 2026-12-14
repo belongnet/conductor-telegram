@@ -7,7 +7,7 @@ import vm from "node:vm";
 import { deflateSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { getDb, closeDb } from "../src/store/db.js";
-import { createWorkspace, getDecision, getWorkspace, linkTelegramMessage } from "../src/store/queries.js";
+import { createWorkspace, getDecision, getWorkspace, linkTelegramMessage, updateWorkspaceThreadId } from "../src/store/queries.js";
 import { GatewayStore } from "../src/cloud/store.js";
 import { FileBridge } from "../src/cloud/bridge.js";
 import { CloudEngine } from "../src/cloud/engine.js";
@@ -21,12 +21,13 @@ import { parseHours } from "../src/cloud/mission.js";
 import { recordActivity } from "../src/cloud/activity.js";
 import { COMMANDS, helpText, menuCommands } from "../src/cloud/registry.js";
 import { applyTelegramFeatures } from "../src/cloud/runtime.js";
+import { cardHtml } from "../src/cloud/rich.js";
 import { detectIntent, normalizeRequest } from "../src/cloud/intents.js";
 
 const OWNER = 9;
 const GROUP = "-1001234";
 
-interface Options { chat?: string; owner?: string | undefined }
+interface Options { chat?: string; owner?: string | undefined; sync?: string }
 type Fixture = ReturnType<typeof createFixture>;
 type From = Record<string, unknown> | null;
 
@@ -142,7 +143,7 @@ function createFixture(options: Options) {
   const boot = () => {
     const engine = new CloudEngine(store, api as unknown as ConductorApiClient, bridge, new CloudGitHub("test"), undefined, true);
     engine.github.access = async () => ({ readable: true, status: 200 });
-    return { engine, commands: new CloudCommands(store, engine, telegram, chat, owner), delivery: new TelegramDelivery(store, telegram) };
+    return { engine, commands: new CloudCommands(store, engine, telegram, chat, owner, options.sync), delivery: new TelegramDelivery(store, telegram) };
   };
   store.set("conductor-user-id", "owner");
   store.set("telegram-bot-username", "conductor_test_bot");
@@ -252,6 +253,33 @@ function createFixture(options: Options) {
 function question(f: Fixture, trackedId: string, text: string, options?: string[]): number {
   return f.bridge.event(trackedId, { id: randomUUID(), type: "human_request", payload: { question: text, ...(options ? { options } : {}) } }).decisionId!;
 }
+
+test("the owner's private chat sees all the gateway's work; a synced group sees and controls only its own", () => fixture(async (f) => {
+  const mine = await f.launch();
+  const secret = question(f, mine, "Rotate the payroll_prod password?", ["Yes", "No"]);
+  f.remoteWorkspaces.push({ id: "remote-1", name: "Synced docs", creatorId: "owner", repoUrl: "https://github.com/org/site", deepLink: "conductor://remote-1", state: "ready", createdAt: "" });
+  const synced = createWorkspace({ name: "Synced docs", prompt: "Docs", repoPath: "conductor-project:p2", telegramChatId: GROUP });
+  updateWorkspaceThreadId(synced.id, 77);
+  f.store.bind(synced.id, { ...f.store.binding(mine)!, workspaceId: "remote-1", sessionId: "remote-1-s", projectId: "p2", synced: true });
+  f.store.set(`cloud-synced:${synced.id}`, true);
+  const asked = question(f, synced.id, "Publish the docs?", ["Publish", "Wait"]);
+  const inGroup = { chat: { id: Number(GROUP), type: "supergroup" }, message_thread_id: 77 };
+  const groupInbox = await f.say("/inbox", inGroup);
+  const seen = text(f.job(`update:${groupInbox}:card`));
+  assert.match(seen, /Publish the docs\?/);
+  assert.doesNotMatch(seen, /payroll_prod|Fix login/, "the private chat's work stays out of a group others can read");
+  const privateInbox = await f.say("/inbox");
+  const all = text(f.job(`update:${privateInbox}:card`));
+  assert.match(all, /Publish the docs\?/);
+  assert.match(all, /payroll_prod/);
+  // The private chat answers what its inbox shows; the group cannot answer the private chat's questions.
+  const answered = await f.say(`/answer ${asked} Publish`);
+  assert.equal(getDecision(asked)?.answer, "Publish");
+  assert.equal(text(f.job(`update:${answered}:reply:0`)), "Answer recorded.");
+  const refused = await f.say(`/answer ${secret} Yes`, inGroup);
+  assert.equal(getDecision(secret)?.answeredAt, null);
+  assert.match(text(f.job(`update:${refused}:reply:0`)), /^There is no question \d+ here/);
+}, { chat: String(OWNER), owner: String(OWNER), sync: GROUP }));
 
 // ── The dashboard ──────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -428,6 +456,36 @@ test("widget requests are answered from local state; strangers and late queries 
   assert.match((await query("w:00000000")).answer.e, /no longer here/);
 }, { chat: String(OWNER), owner: undefined }));
 
+test("the widget answers at once, and what it opens is drawn after, however slow Conductor is", () => fixture(async (f) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const listProjects = f.api.listProjects;
+  f.api.listProjects = async () => { await gate; return listProjects(); };
+  const id = f.nextUpdate();
+  f.store.ingest([{ update_id: id, widget_query: { id: `wq-${id}`, from: { id: OWNER }, chat: { id: OWNER, type: "private" }, message_id: 1, data: "n" } }]);
+  await Promise.race([processQueue(f.store, ["widget"], (row) => f.commands.mission.widget(row)),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("the widget waited on Conductor")), 2000))]);
+  const answered = f.calls.find((c) => c.method === "answerWidgetQuery" && c.payload.widget_query_id === `wq-${id}`);
+  assert.deepEqual(JSON.parse(answered!.payload.data), { ok: "Choose a project below." });
+  assert.equal(f.store.row(`update:${id}:open`)?.kind, "interaction");
+  release();
+  await processQueue(f.store, ["interaction"], (row) => f.commands.mission.interaction(row));
+  assert.match(text(f.job(`update:${id}:card`)), /^New task/);
+  assert.match(text(f.job(`update:${id}:card`)), /Choose a project/);
+}, { chat: String(OWNER), owner: undefined }));
+
+test("a widget answer in another script still fits Telegram's 1024 bytes", () => fixture(async (f) => {
+  const ws = await f.launch();
+  for (let i = 0; i < 15; i++) createWorkspace({ name: `数据迁移任务${i}正在处理所有用户记录和索引重建以及缓存清理与权限检查`, prompt: "p", repoPath: "conductor-project:p1", telegramChatId: f.chat });
+  const asked = question(f, ws, "选择哪个数据库？", ["使用新的分布式数据库集群并迁移所有历史数据记录以及索引".repeat(3), "否"]);
+  const id = f.nextUpdate();
+  f.store.ingest([{ update_id: id, widget_query: { id: `wq-${id}`, from: { id: OWNER }, chat: { id: OWNER, type: "private" }, message_id: 1, data: `o:${asked}:0` } }]);
+  await f.work();
+  const answered = f.calls.find((c) => c.method === "answerWidgetQuery" && c.payload.widget_query_id === `wq-${id}`)!;
+  assert.match(JSON.parse(answered.payload.data).ok, /^Answered: 使用/);
+  assert.ok(Buffer.byteLength(answered.payload.data) <= 1024, `${Buffer.byteLength(answered.payload.data)} bytes`);
+}, { chat: String(OWNER), owner: undefined }));
+
 test("the widget fits Telegram's limits, and its script draws, filters and answers a question in place", async () => {
   assert.ok(deflateSync(Buffer.from(MISSION_WIDGET_HTML, "utf8"), { level: 9 }).length <= 4096);
   const script = MISSION_WIDGET_HTML.match(/<script>([\s\S]*)<\/script>/)![1];
@@ -574,6 +632,22 @@ test("/cancel ends the current turn only: the workspace and its other agents kee
   assert.ok(f.calls.some((c) => c.method === "editMessageText" && /Canceled the current turn in Fix login/.test(c.payload.text)));
 }));
 
+test("a message queued behind a canceled turn is reported as not run, not left saying it was sent", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  f.status.set("s1", "working");
+  const followUp = await f.say("Also update the changelog", { message_thread_id: thread });
+  await f.work();
+  await f.deliver();
+  const cancelSession = f.api.cancelSession;
+  f.api.cancelSession = async (id: string) => ({ ...(await cancelSession(id)), canceledQueuedMessages: 1 });
+  const update = await f.say("/cancel", { message_thread_id: thread });
+  await f.deliver();
+  assert.equal(text(f.job(`update:${update}:cancel:dropped`)), "Not run: canceled with the turn ahead of it. Send it again to continue.");
+  assert.equal(f.job(`update:${update}:cancel:dropped`).statusOf, `update:${followUp}:reply:0`);
+  assert.match(text(f.job(`update:${update}:cancel:done`)), /^Canceled the current turn in Fix login.* A message queued behind it was dropped too; send it again to continue\./);
+}));
+
 test("the Cancel turn button asks which agent when several are working, and cancels only that one", () => fixture(async (f) => {
   const ws = await f.launch();
   f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
@@ -620,6 +694,33 @@ test("/resume waits while a stop is still settling, rather than sending over it"
   assert.equal(f.store.get(`stop:${ws}`), true);
 }));
 
+test("a refused press leaves its button working, and Review starts one review however often it is pressed", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  // Resume refused while something is still in flight: the button still works once it has settled.
+  f.store.set(`stop:${ws}`, true);
+  f.store.enqueue("cloud", "in-flight", { type: "send", trackedId: ws }, "in-flight");
+  f.store.db.prepare("UPDATE gateway_queue SET state='running' WHERE id='in-flight'").run();
+  const status = await f.say("/status", { message_thread_id: thread });
+  await f.deliver();
+  const resume = f.button(f.job(`update:${status}:card`), /^Resume$/);
+  const refused = await f.press(`update:${status}:card`, resume);
+  assert.match(text(f.job(`update:${refused}:resume-refused`)), /Still settling the last stop/);
+  f.store.finish("in-flight", null);
+  const again = await f.press(`update:${status}:card`, resume);
+  assert.notEqual(f.toast(), "Already done.");
+  assert.equal(JSON.parse(f.store.row(`update:${again}:resume`)!.payload).type, "send");
+  assert.equal(f.store.get(`stop:${ws}`), undefined);
+  // Review starts a paid agent, so a second press of the same button starts nothing.
+  const card = await f.say("/status", { message_thread_id: thread });
+  await f.deliver();
+  const review = f.button(f.job(`update:${card}:card`), /^Review$/);
+  await f.press(`update:${card}:card`, review);
+  await f.press(`update:${card}:card`, review);
+  assert.equal(f.toast(), "Already done.");
+  assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE kind='cloud' AND json_extract(payload,'$.type')='review'").get() as { n: number }).n, 1);
+}));
+
 test("/sleep ends the turns and puts the workspace to sleep; /resume wakes it", () => fixture(async (f) => {
   const ws = await f.launch();
   const thread = f.topic(ws);
@@ -637,19 +738,55 @@ test("/sleep ends the turns and puts the workspace to sleep; /resume wakes it", 
 test("/restore brings an archived workspace back into its own topic", () => fixture(async (f) => {
   const ws = await f.launch();
   const thread = f.topic(ws);
+  const sent = (method: string) => f.calls.filter((c) => c.method === method).length;
   const topics = () => (f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE json_extract(payload,'$.method')='createForumTopic'").get() as { n: number }).n;
   const opened = topics();
   await f.say("/archive", { message_thread_id: thread });
   assert.ok(getWorkspace(ws)?.archivedAt);
   assert.ok(f.store.row(`retire-topic:${ws}`));
+  await f.deliver();
+  assert.equal(sent("closeForumTopic"), 1);
   await f.say("/restore", { message_thread_id: thread });
   assert.ok(f.mutations.some(([m]) => m === "unarchiveWorkspace"));
   assert.equal(getWorkspace(ws)?.archivedAt, null);
   assert.equal(getWorkspace(ws)?.telegramThreadId, thread);
   assert.equal(f.store.get(`stop:${ws}`), undefined);
-  assert.ok(f.store.db.prepare("SELECT 1 FROM gateway_queue WHERE json_extract(payload,'$.method')='reopenForumTopic'").get());
+  await f.deliver();
+  assert.equal(sent("reopenForumTopic"), 1);
   assert.equal(topics(), opened, "no second topic");
   assert.ok(f.store.db.prepare("SELECT 1 FROM gateway_activity WHERE workspace_id=? AND kind='restored'").get(ws));
+  // Archived again, the restored workspace's topic closes again.
+  await f.say("/archive", { message_thread_id: thread });
+  await f.deliver();
+  assert.equal(sent("closeForumTopic"), 2);
+  // Restored before its close went out, the topic is simply not closed.
+  await f.say("/restore", { message_thread_id: thread });
+  await f.deliver();
+  await f.say("/archive", { message_thread_id: thread });
+  await f.say("/restore", { message_thread_id: thread });
+  await f.deliver();
+  assert.equal(sent("closeForumTopic"), 2);
+  assert.equal(sent("reopenForumTopic"), 2);
+  assert.equal(getWorkspace(ws)?.archivedAt, null);
+}));
+
+test("a restored workspace whose topic newer work has taken opens a topic of its own", () => fixture(async (f) => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  await f.say("/archive", { message_thread_id: thread });
+  await f.deliver();
+  // Newer work moves into the topic, as /run there does.
+  const newer = createWorkspace({ name: "Newer work", prompt: "Newer", repoPath: "conductor-project:p1", telegramChatId: f.chat });
+  f.store.db.prepare("UPDATE workspaces SET telegram_thread_id=? WHERE id=?").run(thread, newer.id);
+  const before = f.calls.filter((c) => c.method === "createForumTopic").length;
+  await f.say("/restore", { message_thread_id: thread });
+  await f.deliver();
+  assert.equal(f.calls.filter((c) => c.method === "createForumTopic").length, before + 1, "a topic of its own");
+  const own = getWorkspace(ws)?.telegramThreadId;
+  assert.ok(own && own !== thread);
+  assert.equal(getWorkspace(newer.id)?.telegramThreadId, thread, "the newer work keeps its topic");
+  // Nothing is left waiting for a topic, in its own lane or in General.
+  assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE kind='telegram' AND state IN ('pending','blocked')").get() as { n: number }).n, 0);
 }));
 
 test("/preview sets a port, shows open and copy buttons, and is removed from its card", () => fixture(async (f) => {
@@ -896,6 +1033,23 @@ test("rich replies and progress drafts are used where enabled, and fall back to 
   f.store.db.prepare("UPDATE gateway_queue SET payload=json_set(payload,'$.expiresAt',1) WHERE id='progress:draft'").run();
   await f.deliver();
   assert.deepEqual(JSON.parse(f.store.row("progress:draft")!.result!), { suppressed: "Expired before delivery" });
+  // A draft Telegram refuses still reaches the owner, as the turn's quiet progress message, which keeps the turn.
+  const ws = await f.launch();
+  await f.deliver();
+  f.failures.set("sendRichMessageDraft", { response: { error_code: 400, description: "Bad Request: can't parse rich message" } });
+  enqueueProgress(f.store, "progress-r", "turn-r", String(OWNER), "Checking the migration", { workspaceId: ws, sessionId: "s1" });
+  assert.equal(f.job("progress-r:draft").method, "sendRichMessageDraft");
+  await f.deliver();
+  f.failures.clear();
+  assert.ok(f.calls.some((c) => c.method === "sendMessage" && /Checking the migration/.test(c.payload.text) && c.payload.disable_notification));
+  enqueueProgress(f.store, "progress-r2", "turn-r", String(OWNER), "Running the migration", { workspaceId: ws, sessionId: "s1" });
+  assert.equal(f.store.row("progress-r2:draft"), undefined);
+  assert.equal(f.job("progress-r2:edit").method, "editMessageText");
+  // A long progress report is kept, as messages, rather than shown for a moment as a draft.
+  enqueueProgress(f.store, "progress-long", "turn-l", String(OWNER), `Report\n\n${"step done. ".repeat(800)}`, { workspaceId: ws, sessionId: "s1" });
+  assert.equal(f.store.row("progress-long:draft"), undefined);
+  assert.equal(f.job("progress-long:0").method, "sendMessage");
+  assert.ok(f.store.row("progress-long:1"));
   // Switched off by the operator, the gateway sends exactly what it used to.
   applyTelegramFeatures(f.store, { TELEGRAM_RICH_MESSAGES: "off" });
   enqueueText(f.store, "plain", String(OWNER), "## Result", { markdown: true });
@@ -903,6 +1057,32 @@ test("rich replies and progress drafts are used where enabled, and fall back to 
   enqueueProgress(f.store, "progress-2", "turn-2", String(OWNER), "Reading more", { workspaceId: "w", sessionId: "s" });
   assert.equal(f.store.row("progress-2:draft"), undefined);
   assert.equal(f.job("progress-2:0").method, "sendMessage");
+}, { chat: String(OWNER), owner: undefined }));
+
+test("a long rich reply that falls back keeps its parts together, and a question queued again is not repeated", () => fixture(async (f) => {
+  applyTelegramFeatures(f.store, {});
+  const long = (tag: string) => Array.from({ length: 3 }, (_, i) => `${tag} part ${i + 1}\n\n${"word ".repeat(900)}`).join("\n\n");
+  enqueueText(f.store, "first", String(OWNER), long("First"), { markdown: true });
+  enqueueText(f.store, "second", String(OWNER), long("Second"), { markdown: true });
+  assert.equal(f.job("first:0").method, "sendRichMessage");
+  assert.equal(f.job("first:1").partOf, "first:0", "every part is queued with the reply, right behind it");
+  // Telegram has no rich messages: each reply arrives as its own parts, in order, never interleaved.
+  f.failures.set("sendRichMessage", { response: { error_code: 404, description: "Not Found" } });
+  await f.deliver();
+  const sent = f.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.payload.text).match(/(First|Second) part \d/)?.[0] ?? "");
+  assert.deepEqual(sent.filter(Boolean), ["First part 1", "First part 2", "First part 3", "Second part 1", "Second part 2", "Second part 3"]);
+  // Queued again once rich messages are known to be missing, the same reply adds nothing.
+  const queued = (f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE id LIKE 'first:%'").get() as { n: number }).n;
+  enqueueText(f.store, "first", String(OWNER), long("First"), { markdown: true });
+  assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE id LIKE 'first:%'").get() as { n: number }).n, queued);
+  // Where Telegram draws it, the reply is one rich message and its parts are not sent again.
+  f.failures.clear();
+  f.store.clear("telegram-unsupported:rich");
+  f.calls.length = 0;
+  enqueueText(f.store, "third", String(OWNER), long("Third"), { markdown: true });
+  await f.deliver();
+  assert.deepEqual(f.calls.map((c) => c.method), ["sendRichMessage"]);
+  assert.deepEqual(JSON.parse(f.store.row("third:2")!.result!), { suppressed: "Sent in the rich message" });
 }, { chat: String(OWNER), owner: undefined }));
 
 // ── Plain language ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -913,7 +1093,7 @@ test("the plan's phrases are recognized as requests about the owner's work", () 
   assert.deepEqual(detectIntent("Start a new Codex agent here"), { kind: "new", agent: "codex" });
   assert.deepEqual(detectIntent("Show me the preview"), { kind: "preview" });
   assert.deepEqual(detectIntent("What happened overnight?"), { kind: "activity", hours: 12 });
-  assert.deepEqual(detectIntent("Move this into Backend"), { kind: "move", section: "Backend", explicit: false });
+  assert.deepEqual(detectIntent("Move this into Backend"), { kind: "move", section: "Backend" });
   assert.deepEqual(detectIntent("Stop this agent, not the others"), { kind: "cancel" });
   // The way people actually type and speak them.
   assert.deepEqual(detectIntent("hey, what’s waiting for me?? 🙏"), { kind: "inbox" });
@@ -921,7 +1101,7 @@ test("the plan's phrases are recognized as requests about the owner's work", () 
   assert.deepEqual(detectIntent("Can you show me the preview please."), { kind: "preview" });
   assert.deepEqual(detectIntent("What happened in the last 6 hours?"), { kind: "activity", hours: 6 });
   assert.deepEqual(detectIntent("what did I miss this week"), { kind: "activity", hours: 168 });
-  assert.deepEqual(detectIntent("Put this into the Frontend Team section"), { kind: "move", section: "Frontend Team", explicit: true });
+  assert.deepEqual(detectIntent("Put this into the Frontend Team section"), { kind: "move", section: "Frontend Team" });
   assert.deepEqual(detectIntent("stop everything"), { kind: "stop" });
   assert.deepEqual(detectIntent("spin up another claude agent"), { kind: "new", agent: "claude" });
   assert.equal(normalizeRequest("  OK so,   Show me the PREVIEW!!  "), "show me the preview");
@@ -989,6 +1169,11 @@ test("an inferred change asks first: a section move, and cancelling the one agen
   // "Move this into utils.ts" names no section: it is work for the agent.
   const code = await f.say("Move this into utils.ts", { message_thread_id: thread });
   assert.equal(JSON.parse(f.store.row(`update:${code}:action`)!.payload).prompt, "Move this into utils.ts");
+  // Nor does a document's own section: only a Conductor section that exists is a move.
+  const faq = await f.say("Move this to the FAQ section", { message_thread_id: thread });
+  assert.equal(f.store.row(`update:${faq}:confirm`), undefined);
+  assert.equal(JSON.parse(f.store.row(`update:${faq}:action`)!.payload).prompt, "Move this to the FAQ section");
+  assert.ok(!f.sections.some((s) => s.name === "FAQ"));
   // A reply to one agent's message points at that agent.
   f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
   f.status.set("s1", "working");
@@ -1042,6 +1227,14 @@ test("a voice note is a request when its words are one, in a topic or in General
       await f.work();
       assert.equal(JSON.parse(f.store.row(`update:${work}:action`)!.payload).prompt, "Please fix the flaky upload test");
       assert.equal(f.mutations.filter(([m]) => m === "sendMessage").length, sends + 1);
+      // /send says the note is for the agent, whatever its words.
+      heard = "Show me the preview.";
+      const sent = await voice({ message_thread_id: thread, caption: "/send" });
+      await processQueue(f.store, ["media"], (row) => f.commands.media(row));
+      await f.work();
+      assert.equal(f.store.row(`update:${sent}:media:card`), undefined);
+      assert.equal(JSON.parse(f.store.row(`update:${sent}:action`)!.payload).prompt, "Show me the preview.");
+      assert.equal(f.mutations.filter(([m]) => m === "sendMessage").length, sends + 2);
     });
   } finally {
     globalThis.fetch = previousFetch;
@@ -1161,6 +1354,33 @@ test("a lookup shown only to the owner falls back to a message where Telegram re
   const refused = await f.press(cardId, latest);
   assert.match(text(f.job(`update:${refused}:latest`)), /Fixed the login redirect/);
 }));
+
+test("a long latest reply is cut where Telegram counts, with every tag closed", () => fixture(async (f) => {
+  applyTelegramFeatures(f.store, { TELEGRAM_RICH_MESSAGES: "off" });
+  const ws = await f.launch();
+  // One code block dense with characters HTML escapes: its text is well under Telegram's limit, its HTML well over 4000.
+  const reply = `**Done:** a && b < c\n\n\`\`\`ts\n${"x &&= y;\n".repeat(380)}\`\`\`\n\nThat is all.`;
+  f.store.set(`latest-reply:${ws}`, { at: Date.now(), text: reply });
+  const status = await f.say("/status", { message_thread_id: f.topic(ws) });
+  await f.deliver();
+  const shown = await f.press(`update:${status}:card`, f.button(f.job(`update:${status}:card`), /^Latest reply$/));
+  const html = String(f.job(`update:${shown}:latest`).payload.text);
+  assert.match(html, /^<b>Latest reply · Fix login<\/b>/);
+  const visible = html.replace(/<[^>]+>/g, "").replace(/&(?:lt|gt|amp|quot);/g, "_");
+  assert.ok(visible.length <= 4096, `visible length ${visible.length}`);
+  for (const tag of ["b", "i", "code", "pre", "blockquote", "a"]) {
+    const opened = (html.match(new RegExp(`<${tag}(?:\\s[^>]*)?>`, "g")) ?? []).length;
+    assert.equal((html.match(new RegExp(`</${tag}>`, "g")) ?? []).length, opened, `<${tag}> is closed`);
+  }
+  assert.doesNotMatch(html, /&[a-z#0-9]*$/, "no entity is cut");
+}));
+
+test("a long card's text version is cut between chunks, never through a tag", () => {
+  const html = cardHtml({ markdown: `**Activity**\n\n\`\`\`\n${"a && b < c;\n".repeat(700)}\`\`\`` });
+  assert.ok(html.endsWith("\n…"));
+  assert.ok(html.replace(/<[^>]+>/g, "").replace(/&(?:lt|gt|amp|quot);/g, "_").length <= 4096);
+  assert.equal((html.match(/<pre>/g) ?? []).length, (html.match(/<\/pre>/g) ?? []).length);
+});
 
 test("a dashboard the owner deleted is not brought back by its live refresh", () => fixture(async (f) => {
   const ws = await f.launch();

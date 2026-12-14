@@ -4,7 +4,7 @@ import {createWorkspace, getWorkspace, updateWorkspaceConductorBinding, upsertTh
 import {CloudEngine, transcriptText} from "./engine.js";
 import {nativeSessionProvider} from "./messages.js";
 import {clip, creationKey, threadName, workspaceName} from "./names.js";
-import {enqueueTelegram} from "./telegram.js";
+import {enqueueTelegram, nextRowId} from "./telegram.js";
 
 /** Discovery only attaches existing work; it never sends, wakes, cancels, or creates native work. */
 export class CloudWorkspaceSync {
@@ -112,7 +112,7 @@ export class CloudWorkspaceSync {
     const ws = getWorkspace(id);
     if (!ws || ws.telegramThreadId) return;
     this.engine.store.set(`topic-required:${id}`, true);
-    enqueueTelegram(this.engine.store, `create-topic:${id}`, {method: "createForumTopic", workspaceId: id,
+    enqueueTelegram(this.engine.store, nextRowId(this.engine.store, `create-topic:${id}`), {method: "createForumTopic", workspaceId: id,
       payload: {chat_id: this.chatId, name: clip(name, 128)}}, 20);
   }
 

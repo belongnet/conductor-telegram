@@ -16,7 +16,7 @@ import { getWorkspace, updateWorkspaceConductorBinding, updateWorkspaceStatus, g
 import { GatewayStore, type CloudBinding, type QueueRow } from "./store.js";
 import { FileBridge } from "./bridge.js";
 import { CloudGitHub, GitHubError, ProjectCatalog, type CloudPr } from "./catalog.js";
-import { enqueueTelegram, enqueueText, enqueueStatus, enqueueProgress, TerminalError, safeDetail, statusCardSeen, topicOpening, type TelegramJob } from "./telegram.js";
+import { enqueueTelegram, enqueueText, enqueueStatus, enqueueProgress, TerminalError, safeDetail, statusCardSeen, topicOpening, nextRowId, latestRowId, type TelegramJob } from "./telegram.js";
 import { telegramReplyText } from "../bot/format.js";
 import { clip, creationKey, taskTitle, threadLabel, threadName, threadTitle, workspaceName } from "./names.js";
 import type { Workspace } from "../types/index.js";
@@ -169,6 +169,8 @@ interface AttachmentProgress {
 }
 /** After Conductor says it has no attachment endpoint, links are used for an hour before asking again. */
 const NATIVE_ATTACHMENTS_RECHECK_MS = 3600_000;
+/** Allocations one file may use before its turn sends signed links instead: storage out of reach must not hold the message. */
+const NATIVE_ATTACHMENT_ATTEMPTS = 3;
 
 export class CloudEngine {
   readonly catalog: ProjectCatalog;
@@ -435,7 +437,8 @@ export class CloudEngine {
       this.store.set(`topic-required:${ws.id}`, true);
       // A topic opened for the work gets its control card once the topic exists.
       if (!this.store.row(`create-topic:${ws.id}`) && this.store.get<boolean>("telegram-control-cards")) this.store.set(`control-card-due:${ws.id}`, Date.now());
-      enqueueTelegram(this.store, `create-topic:${ws.id}`, { method: "createForumTopic", workspaceId: ws.id,
+      // A topic opened before and since lost, to newer work or to a retirement before it opened, is opened again.
+      enqueueTelegram(this.store, nextRowId(this.store, `create-topic:${ws.id}`), { method: "createForumTopic", workspaceId: ws.id,
         payload: { chat_id: ws.telegramChatId, name: clip(ws.name, 128) } }, 0);
     }
     this.announceCreated(ws.id);
@@ -592,7 +595,7 @@ export class CloudEngine {
         if (!ws.telegramChatId.startsWith("-")) return;
         // The close joins the topic's own message lane, so notices already queued for it are delivered first.
         this.store.enqueue("telegram", `${ws.telegramChatId}:${ws.telegramThreadId}`, { method: "closeForumTopic", workspaceId: trackedId,
-          payload: { chat_id: ws.telegramChatId, message_thread_id: ws.telegramThreadId } }, `retire-topic:${trackedId}`, 20);
+          payload: { chat_id: ws.telegramChatId, message_thread_id: ws.telegramThreadId } }, nextRowId(this.store, `retire-topic:${trackedId}`), 20);
       } else if (opened.state === "pending") {
         // Conductor can destroy a workspace before Telegram has opened its topic. Nothing is owed to a topic that never
         // existed, and rows left waiting for it would hold their delivery lane forever. A creation already in flight is
@@ -1092,13 +1095,21 @@ export class CloudEngine {
     if (state) this.store.set(`session:${sessionId}`, { ...state, stopped: true, terminal: true });
     const session = await this.api.getSession(sessionId).catch(() => undefined);
     const thread = session ? threadLabel(session.name, session.model ?? session.resolvedModel ?? state?.model) : "this thread";
+    // Conductor also drops the messages queued behind the turn, and says how many.
+    let dropped = 0;
     if (status.status === "working") {
-      try { await this.api.cancelSession(sessionId); }
+      try { dropped = (await this.api.cancelSession(sessionId)).canceledQueuedMessages ?? 0; }
       catch (error) { if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) throw error; }
     }
     recordActivity(this.store, { key: `canceled:${row.id}`, workspaceId: action.trackedId, sessionId, kind: "canceled" });
+    // The newest of them is the turn this thread last sent: its card says it never ran, rather than "Sent to …".
+    if (dropped && state?.statusId && state.statusId !== action.statusId) {
+      this.status(`${row.id}:dropped`, action.trackedId, state.statusId, "Not run: canceled with the turn ahead of it. Send it again to continue.", sessionId);
+    }
+    const queued = dropped === 1 ? " A message queued behind it was dropped too; send it again to continue."
+      : dropped > 1 ? ` ${dropped} messages queued behind it were dropped too; send them again to continue.` : "";
     this.status(`${row.id}:done`, action.trackedId, action.statusId, status.status === "working"
-      ? `Canceled the current turn in ${thread}. Other threads keep running, and the next message starts a new turn.`
+      ? `Canceled the current turn in ${thread}.${queued} Other threads keep running, and the next message starts a new turn.`
       : `Nothing was running in ${thread}. Nothing was canceled.`, sessionId);
   }
 
@@ -1147,8 +1158,11 @@ export class CloudEngine {
         if (owner && owner.id !== ws.id) {
           // Newer work took the topic. The restored workspace gets its own rather than sharing one.
           this.store.db.prepare("UPDATE workspaces SET telegram_thread_id=NULL WHERE id=?").run(ws.id);
-        } else if (this.store.row(`retire-topic:${ws.id}`)) {
-          enqueueTelegram(this.store, `restore-topic:${row.id}`, { method: "reopenForumTopic", workspaceId: ws.id,
+        } else {
+          // A close still waiting is simply not sent; a topic already closed is reopened.
+          const retire = this.store.row(latestRowId(this.store, `retire-topic:${ws.id}`));
+          if (retire?.state === "pending") this.store.finish(retire.id, { supersededBy: `${row.id}:restore` });
+          else if (retire) enqueueTelegram(this.store, `restore-topic:${row.id}`, { method: "reopenForumTopic", workspaceId: ws.id,
             payload: { chat_id: ws.telegramChatId, message_thread_id: ws.telegramThreadId } }, 0);
         }
       }
@@ -1196,10 +1210,16 @@ export class CloudEngine {
           this.store.clear(key);
           return null;
         }
-        if (conductorApiRejected(error)) { this.store.clear(key); return null; }
+        if (conductorApiRejected(error) || item.attempt >= NATIVE_ATTACHMENT_ATTEMPTS) { this.store.clear(key); return null; }
         throw error;
       }
-      await this.api.uploadAttachment(created.upload, bytes);
+      try {
+        await this.api.uploadAttachment(created.upload, bytes);
+      } catch (error) {
+        // Storage that refuses the file, or stays out of reach, costs this turn its native files, never its message.
+        if (!(error instanceof ConductorApiError && error.retryable) || item.attempt >= NATIVE_ATTACHMENT_ATTEMPTS) { this.store.clear(key); return null; }
+        throw error;
+      }
       item.id = created.attachment.id;
       item.path = created.attachment.path || undefined;
       this.store.set(key, progress);

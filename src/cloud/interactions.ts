@@ -87,6 +87,16 @@ export class Interactions<A> {
     })();
   }
 
+  /** Gives a used mutation back when its press was refused and changed nothing, so the button works once the state allows. */
+  release(id: string, by: string): void {
+    this.store.db.transaction(() => {
+      const interaction = this.store.get<Interaction<A>>(`interaction:${id}`);
+      if (!interaction?.consumedAt || interaction.consumedBy !== by) return;
+      const { consumedAt: _at, consumedBy: _by, ...unused } = interaction;
+      this.store.set(`interaction:${id}`, unused);
+    })();
+  }
+
   /** Expired buttons are forgotten a day after they stop working, so a late press still reads as expired, not unknown. */
   prune(): void {
     this.store.assertWriter?.();

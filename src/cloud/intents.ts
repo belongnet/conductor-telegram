@@ -19,8 +19,8 @@ export type Intent =
   | { kind: "preview" }
   | { kind: "latest" }
   | { kind: "threads" }
-  /** A section move. `explicit` when the words said "section"; otherwise the section must already exist. */
-  | { kind: "move"; section: string; explicit: boolean }
+  /** A section move. It applies only to a section that already exists; anything else is work for the agent. */
+  | { kind: "move"; section: string }
   /** The current turn of the targeted thread, and nothing else. */
   | { kind: "cancel" }
   | { kind: "stop" }
@@ -84,8 +84,8 @@ const RULES: Array<[RegExp, (match: RegExpMatchArray) => Intent]> = [
   [new RegExp(`^(?:show|send|give|get)${ME} (?:the |your )?(?:latest|last) (?:reply|answer|response)$`), () => ({ kind: "latest" })],
   [new RegExp(`^(?:show|list)${ME} (?:the |all )?threads${HERE}$`), () => ({ kind: "threads" })],
   [new RegExp(`^(?:show|open)${ME} (?:the )?(?:controls|control card|workspace card)$`), () => ({ kind: "status" })],
-  [/^move (?:this|it|this workspace|the workspace)(?: workspace)? (?:in)?to (?:the )?(.{1,40}?)( section)?$/, (m) => ({ kind: "move", section: m[1].trim(), explicit: !!m[2] })],
-  [/^put (?:this|it|this workspace)(?: workspace)? in(?:to)? (?:the )?(.{1,40}?) section$/, (m) => ({ kind: "move", section: m[1].trim(), explicit: true })],
+  [/^move (?:this|it|this workspace|the workspace)(?: workspace)? (?:in)?to (?:the )?(.{1,40}?)(?: section)?$/, (m) => ({ kind: "move", section: m[1].trim() })],
+  [/^put (?:this|it|this workspace)(?: workspace)? in(?:to)? (?:the )?(.{1,40}?) section$/, (m) => ({ kind: "move", section: m[1].trim() })],
   // Stopping: one thread's turn, or everything.
   [/^(?:stop|cancel|kill|halt|abort|interrupt) (?:just |only )?(?:this|that|the current) (?:agent|thread|turn|run|one)(?:,? (?:but |and )?(?:not|leave|keep) (?:the )?others?(?: (?:running|alone|going))?)?(?: only)?$/, () => ({ kind: "cancel" })],
   [/^(?:stop|cancel) (?:only|just) (?:this|that)(?: one| agent| thread)?$/, () => ({ kind: "cancel" })],
