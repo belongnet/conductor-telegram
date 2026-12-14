@@ -5,6 +5,7 @@ import { contentTypeFor } from "./media-types.js";
 import type { ConductorMcpClient } from "../integrations/conductor-mcp.js";
 import { ConductorReads } from "./reads.js";
 import { ModelCatalog } from "./models.js";
+import { recordActivity } from "./activity.js";
 import { deterministicUuid } from "../lanes/controller-policy.js";
 import { assistantTextFromTranscriptEvent, GITHUB_PR_URL_RE, githubPrUrlMatchesRepo } from "../lanes/decide.js";
 import { findSubmittedMessage, isSubmittedMessage, messageEnvelope, nativeTurnFailure, nativeSessionProvider, ATTACHMENTS_ONLY_PROMPT } from "./messages.js";
@@ -41,7 +42,7 @@ function providerRouteWasUsed(used: readonly string[], provider: Provider): bool
   return used.includes(provider.agent) || used.includes(providerRouteKey(provider));
 }
 export interface CloudAction {
-  type: "launch" | "send" | "thread" | "review" | "stop" | "archive" | "rename" | "renamethread";
+  type: "launch" | "send" | "thread" | "review" | "stop" | "archive" | "rename" | "renamethread" | "cancel" | "sleep" | "restore";
   trackedId: string; prompt?: string; projectId?: string; sessionId?: string;
   telegramMessageId?: string;
   provider?: Provider; fileIds?: string[]; reviewHead?: string; recovery?: boolean; episode?: string;
@@ -266,16 +267,17 @@ export class CloudEngine {
       if (binding) this.store.bind(action.trackedId, { ...binding, stopped: true });
       updateWorkspaceStatus(action.trackedId, "stopped");
     }
-    this.store.enqueue("cloud", `${action.trackedId}${["stop", "archive"].includes(action.type) ? ":control" : ""}`, action, id,
-      ["stop", "archive"].includes(action.type) ? 0 : 10);
+    // Cancel and sleep act on what is running now, so they share the control lane with stop and never wait behind sends.
+    const control = ["stop", "archive", "cancel", "sleep"].includes(action.type);
+    this.store.enqueue("cloud", `${action.trackedId}${control ? ":control" : ""}`, action, id, control ? 0 : 10);
   }
 
   async action(row: QueueRow): Promise<void> {
     const action = JSON.parse(row.payload) as CloudAction;
     const ws = getWorkspace(action.trackedId);
     if (!ws) throw new TerminalError("This workspace's record no longer exists. Start again with /run <project> <task>.");
-    if (!["stop", "archive"].includes(action.type) && this.stopped(row, action)) return;
-    if (ws.archivedAt && !["stop", "archive"].includes(action.type)) {
+    if (!["stop", "archive", "sleep", "restore"].includes(action.type) && this.stopped(row, action)) return;
+    if (ws.archivedAt && !["stop", "archive", "restore"].includes(action.type)) {
       throw new TerminalError("This workspace is no longer available. Start again with /run <project> <task>.");
     }
     if (action.mediaPending) {
@@ -301,6 +303,9 @@ export class CloudEngine {
       }
       throw new TerminalError("This historical workspace has no verified cloud binding. Start a new task using /run <project>.");
     }
+    if (action.type === "cancel") return this.cancelTurn(row, action, binding);
+    if (action.type === "sleep") return this.sleep(row, action, binding);
+    if (action.type === "restore") return this.restore(row, action, binding);
     if (action.type === "stop" || action.type === "archive") {
       // Include in-flight creations discovered after a lost response. A session can disappear
       // between the list and cancel calls; that one is already stopped, so keep settling the rest.
@@ -331,6 +336,7 @@ export class CloudEngine {
       if (action.legacyTerminal) completePendingCloudTerminalIntent(ws.id, action.legacyTerminal);
       // A workspace stopped before its topic was asked for is still somewhere the owner can go. An archived one is not.
       if (action.type === "stop") this.announceCreated(ws.id); else this.store.clear(`created-link:${ws.id}`);
+      recordActivity(this.store, { key: `${action.type}:${row.id}`, workspaceId: ws.id, kind: action.type === "archive" ? "archived" : "stopped" });
       this.status(`${row.id}:done`, ws.id, action.statusId, action.type === "archive" ? "Cloud workspace archived." : "All cloud threads stopped.");
       return;
     }
@@ -423,8 +429,12 @@ export class CloudEngine {
   openTopic(trackedId: string): void {
     const ws = getWorkspace(trackedId);
     if (!ws || ws.archivedAt) return;
-    if (ws.telegramChatId.startsWith("-") && !ws.telegramThreadId) {
+    // A forum group has topics; so does the bot's private chat once the owner turned them on with /setup topics.
+    const topics = ws.telegramChatId.startsWith("-") || (/^[1-9]\d*$/.test(ws.telegramChatId) && !!this.store.get<boolean>("private-topics"));
+    if (topics && !ws.telegramThreadId) {
       this.store.set(`topic-required:${ws.id}`, true);
+      // A topic opened for the work gets its control card once the topic exists.
+      if (!this.store.row(`create-topic:${ws.id}`) && this.store.get<boolean>("telegram-control-cards")) this.store.set(`control-card-due:${ws.id}`, Date.now());
       enqueueTelegram(this.store, `create-topic:${ws.id}`, { method: "createForumTopic", workspaceId: ws.id,
         payload: { chat_id: ws.telegramChatId, name: clip(ws.name, 128) } }, 0);
     }
@@ -441,6 +451,35 @@ export class CloudEngine {
     this.store.db.transaction(() => {
       this.notify(`created:${trackedId}`, trackedId, `Conductor workspace created: ${link}`, undefined, { silent: true });
       this.store.clear(key);
+    })();
+  }
+
+  /**
+   * Continues stopped or sleeping work, only because the owner asked. Whatever was queued for the workspace before it
+   * stopped is retired first and never runs: the one continuation sent is this one, to the thread Telegram targets.
+   */
+  resume(id: string, trackedId: string, options: { prompt?: string; sessionId?: string; statusId?: string; telegramMessageId?: string } = {}):
+    "queued" | "busy" | "not-stopped" | "archived" | "missing" {
+    const ws = getWorkspace(trackedId);
+    const binding = this.store.binding(trackedId);
+    if (!ws || !binding) return "missing";
+    if (ws.archivedAt) return "archived";
+    const fenced = !!this.store.get(`stop:${trackedId}`) || binding.stopped;
+    if (!fenced && !this.store.get(`sleeping:${trackedId}`)) return "not-stopped";
+    return this.store.db.transaction(() => {
+      if (this.store.row(id)) return "queued" as const;
+      const rows = this.store.db.prepare(`SELECT id,state,payload FROM gateway_queue WHERE kind IN ('cloud','media') AND state IN ('pending','running','blocked')
+        AND (json_extract(payload,'$.trackedId')=? OR json_extract(payload,'$.action.trackedId')=?)`).all(trackedId, trackedId) as Array<{ id: string; state: string; payload: string }>;
+      // A stop still settling, or anything in flight, finishes first: resuming over it could send twice.
+      const control = (row: { payload: string }): boolean => ["stop", "archive", "cancel", "sleep"].includes(JSON.parse(row.payload).type);
+      if (rows.some(row => row.state === "running" || (row.state === "pending" && control(row)))) return "busy" as const;
+      for (const row of rows) this.store.finish(row.id, { suppressed: "Superseded by an explicit resume" });
+      this.store.clear(`stop:${trackedId}`);
+      this.store.bind(trackedId, { ...binding, stopped: false });
+      if (ws.status === "stopped") updateWorkspaceStatus(trackedId, "done");
+      this.queue(id, { type: "send", trackedId, sessionId: options.sessionId, statusId: options.statusId, telegramMessageId: options.telegramMessageId,
+        prompt: options.prompt?.trim() || "Continue the task from where you stopped. Check the current state of the workspace first, then carry on." });
+      return "queued" as const;
     })();
   }
 
@@ -549,6 +588,8 @@ export class CloudEngine {
       if (!opened) return;
       if (ws.telegramThreadId) {
         if (getRepoTopicByThreadId(ws.telegramChatId, ws.telegramThreadId) || getWorkspaceByThreadId(ws.telegramChatId, ws.telegramThreadId)) return;
+        // Telegram closes topics only in groups. A private chat's topic stays open, and its history stays readable.
+        if (!ws.telegramChatId.startsWith("-")) return;
         // The close joins the topic's own message lane, so notices already queued for it are delivered first.
         this.store.enqueue("telegram", `${ws.telegramChatId}:${ws.telegramThreadId}`, { method: "closeForumTopic", workspaceId: trackedId,
           payload: { chat_id: ws.telegramChatId, message_thread_id: ws.telegramThreadId } }, `retire-topic:${trackedId}`, 20);
@@ -1012,7 +1053,7 @@ export class CloudEngine {
     // session has no possible predecessor and may use its next working observation immediately.
     const sharedSessionSubmission = (submissionQueued || reconciledSubmission) &&
       (!!binding.synced || !!state.sentMessageId);
-    this.store.set(`session:${sessionId}`, { ...state, sentMessageId: payload.messageId, sentAt: Date.now(), terminal: false, episode, statusId,
+    this.store.set(`session:${sessionId}`, { ...state, sentMessageId: payload.messageId, sentAt: Date.now(), terminal: false, stopped: false, episode, statusId,
       taskPrompt: action.recovery ? state.taskPrompt ?? action.prompt : action.prompt,
       fileIds,
       seenWorking: false, seenReply: false,
@@ -1026,7 +1067,95 @@ export class CloudEngine {
     } else this.store.set(`recovery-providers:${episode}`, [...new Set([...(this.store.get<string[]>(`recovery-providers:${episode}`) ?? []), providerRouteKey(state)])]);
     updateWorkspaceStatus(action.trackedId, "running");
     this.store.set(`poll-after:${action.trackedId}`, 0);
+    this.store.clear(`sleeping:${action.trackedId}`);
+    recordActivity(this.store, { key: `sent:${row.id}`, workspaceId: action.trackedId, sessionId,
+      kind: action.type === "launch" ? "started" : action.recovery ? (action.previousSessionId && action.previousSessionId !== sessionId ? "recovered" : "resumed") : "sent",
+      detail: action.recovery ? `${state.agent} (${state.model})` : firstLine(action.prompt) });
     this.status(`${row.id}:sent`, action.trackedId, statusId, receipt, sessionId);
+  }
+
+  /**
+   * Cancels one thread's current turn and nothing else: other threads keep running and the workspace takes new work.
+   * The thread is fenced first, so the poll that sees its turn end never takes that for a stall and continues it.
+   */
+  private async cancelTurn(row: QueueRow, action: CloudAction, binding: CloudBinding): Promise<void> {
+    const sessionId = action.sessionId ?? binding.sessionId;
+    if (!sessionId) throw new TerminalError("This workspace has no thread to cancel.");
+    let status: Awaited<ReturnType<ConductorApiClient["getSessionStatus"]>>;
+    try { status = await this.api.getSessionStatus(sessionId); }
+    catch (error) {
+      if (conductorApiRejected(error) && [404, 410].includes(error.status ?? 0)) throw new TerminalError("That thread no longer exists.");
+      throw error;
+    }
+    if (status.workspaceId !== binding.workspaceId) throw new TerminalError("Session belongs to another cloud workspace");
+    const state = this.store.get<SessionState>(`session:${sessionId}`);
+    if (state) this.store.set(`session:${sessionId}`, { ...state, stopped: true, terminal: true });
+    const session = await this.api.getSession(sessionId).catch(() => undefined);
+    const thread = session ? threadLabel(session.name, session.model ?? session.resolvedModel ?? state?.model) : "this thread";
+    if (status.status === "working") {
+      try { await this.api.cancelSession(sessionId); }
+      catch (error) { if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) throw error; }
+    }
+    recordActivity(this.store, { key: `canceled:${row.id}`, workspaceId: action.trackedId, sessionId, kind: "canceled" });
+    this.status(`${row.id}:done`, action.trackedId, action.statusId, status.status === "working"
+      ? `Canceled the current turn in ${thread}. Other threads keep running, and the next message starts a new turn.`
+      : `Nothing was running in ${thread}. Nothing was canceled.`, sessionId);
+  }
+
+  /**
+   * Puts a workspace to sleep. Its turns are ended first and fenced, so the poller never mistakes the sleep for a
+   * stalled task and wakes it with a continuation. The next message wakes it.
+   */
+  private async sleep(row: QueueRow, action: CloudAction, binding: CloudBinding): Promise<void> {
+    const sessions = await this.api.listWorkspaceSessions(binding.workspaceId);
+    for (const session of sessions) {
+      const state = this.store.get<SessionState>(`session:${session.id}`);
+      if (state && !state.terminal) this.store.set(`session:${session.id}`, { ...state, stopped: true, terminal: true });
+      const status = await this.api.getSessionStatus(session.id).catch(() => undefined);
+      if (status?.status === "working") {
+        try { await this.api.cancelSession(session.id); }
+        catch (error) { if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) throw error; }
+      }
+    }
+    const result = await this.api.sleepWorkspace(binding.workspaceId);
+    if (result.status === "archived") {
+      this.retire(action.trackedId, "archived");
+      this.status(`${row.id}:done`, action.trackedId, action.statusId, "Conductor reports this workspace archived. Use /restore to bring it back.");
+      return;
+    }
+    this.store.set(`sleeping:${action.trackedId}`, Date.now());
+    if (!this.store.get(`stop:${action.trackedId}`)) updateWorkspaceStatus(action.trackedId, "done");
+    recordActivity(this.store, { key: `slept:${row.id}`, workspaceId: action.trackedId, kind: "slept" });
+    this.status(`${row.id}:done`, action.trackedId, action.statusId, "Workspace is sleeping. Send a message to wake it.");
+  }
+
+  /**
+   * Brings an archived workspace back where it was: its record, its topic and its bridge credential. Polling resumes
+   * from each thread's last forwarded message, so nothing already in Telegram is sent again.
+   */
+  private async restore(row: QueueRow, action: CloudAction, binding: CloudBinding): Promise<void> {
+    await this.api.unarchiveWorkspace(binding.workspaceId);
+    const ws = getWorkspace(action.trackedId)!;
+    this.store.db.transaction(() => {
+      this.store.db.prepare("UPDATE workspaces SET archived_at=NULL,status='done' WHERE id=?").run(ws.id);
+      this.store.db.prepare("UPDATE gateway_credentials SET revoked=0 WHERE workspace_id=?").run(ws.id);
+      this.store.clear(`stop:${ws.id}`);
+      this.store.bind(ws.id, { ...this.store.binding(ws.id)!, stopped: false });
+      this.store.set(`poll-after:${ws.id}`, 0);
+      if (ws.telegramThreadId) {
+        const owner = getWorkspaceByThreadId(ws.telegramChatId, ws.telegramThreadId);
+        if (owner && owner.id !== ws.id) {
+          // Newer work took the topic. The restored workspace gets its own rather than sharing one.
+          this.store.db.prepare("UPDATE workspaces SET telegram_thread_id=NULL WHERE id=?").run(ws.id);
+        } else if (this.store.row(`retire-topic:${ws.id}`)) {
+          enqueueTelegram(this.store, `restore-topic:${row.id}`, { method: "reopenForumTopic", workspaceId: ws.id,
+            payload: { chat_id: ws.telegramChatId, message_thread_id: ws.telegramThreadId } }, 0);
+        }
+      }
+      recordActivity(this.store, { key: `restored:${row.id}`, workspaceId: ws.id, kind: "restored" });
+    })();
+    this.openTopic(ws.id);
+    this.status(`${row.id}:done`, ws.id, action.statusId, "Workspace restored. Send a message to continue it.");
   }
 
   /**
@@ -1232,6 +1361,10 @@ export class CloudEngine {
             if (phase === "commentary" && turn) enqueueProgress(this.store, id, `${session.id}:${turn}`, ws.telegramChatId, reply,
               {workspaceId: trackedId, sessionId: session.id, threadId: ws.telegramThreadId});
             else this.notify(id, trackedId, reply, session.id, { markdown: true });
+            // Mission Control shows each workspace's latest line, and "Latest reply" resends its last answer.
+            this.store.set(`pulse:${trackedId}`, { at: Date.now(), sessionId: session.id, text: pulseLine(text) });
+            if (phase !== "commentary") this.store.set(`latest-reply:${trackedId}`, { at: Date.now(), sessionId: session.id, messageId: message.id,
+              label: sessions.length > 1 ? threadLabel(session.name, session.model ?? session.resolvedModel ?? state?.model) : undefined, text: text.slice(0, 12_000) });
           }
           if (state) this.store.set(`session:${session.id}`, state);
           upsertThreadCursor({ workspaceId: trackedId, sessionId: session.id, backendKind: "cloud-api", lastForwardedRowid: message.sessionIndex, lastMessageId: message.id, title: session.name });
@@ -1271,10 +1404,16 @@ export class CloudEngine {
         else this.status(`complete:${session.id}:${state.sentMessageId}`, trackedId, state.statusId, state.role === "review"
           ? `Review complete for ${state.reviewHead}. Findings do not bypass merge checks.` : recovered ? `Conductor task finished after recovery in ${state.agent} (${state.model}).` : "Conductor task finished.", session.id);
         state.terminal = true; this.store.set(`session:${session.id}`, state);
+        recordActivity(this.store, { key: `finished:${session.id}:${state.sentMessageId}`, workspaceId: trackedId, sessionId: session.id, kind: "finished",
+          detail: state.role === "review" ? `Review of ${state.reviewHead?.slice(0, 7) ?? "PR"}` : firstLine(state.taskPrompt) });
       } else if (status.status === "error" || (status.status === "idle" && state.nativeFailure && messages.length < 100)) {
         const detail = state.nativeFailure ?? status.errorMessage ?? status.lastError ?? "Unknown Conductor session error";
         if (recoverableProviderError(detail)) await this.recover(trackedId, binding, session.id, state, detail);
-        else this.notify(`error:${session.id}:${state.sentMessageId}`, trackedId, `Conductor reported an error: ${safeDetail(detail, 1000)}\nUse /send to continue after addressing it.`, session.id);
+        else {
+          this.notify(`error:${session.id}:${state.sentMessageId}`, trackedId, `Conductor reported an error: ${safeDetail(detail, 1000)}\nUse /send to continue after addressing it.`, session.id);
+          recordActivity(this.store, { key: `failed:${session.id}:${state.sentMessageId}`, workspaceId: trackedId, sessionId: session.id, kind: "failed",
+            detail: safeDetail(detail, 200) });
+        }
       } else if (status.status === "idle" && dormant && messages.length < 100 && !pendingQuestion && state.sentMessageId && !state.recoveryAttempted &&
           // Conductor queues a message to a sleeping workspace and wakes it itself. Only a turn seen running, or one
           // that already produced output, can have slept mid-task; a younger silent turn is still waiting to wake.
@@ -1426,4 +1565,16 @@ export function messageContainsExactText(content: unknown, text: string, depth =
   if (!content || typeof content !== "object") return false;
   const value = content as Record<string, unknown>;
   return [value.text, value.content, value.message].some(part => part !== undefined && messageContainsExactText(part, text, depth + 1));
+}
+
+/** The first non-empty line, for activity summaries. */
+function firstLine(text: string | undefined): string | undefined {
+  const line = String(text ?? "").split(/\r?\n/).map(part => part.trim()).find(Boolean);
+  return line ? clip(line, 160) : undefined;
+}
+
+/** One line of progress for the dashboard, without Markdown decoration. */
+function pulseLine(text: string): string {
+  const line = text.split(/\r?\n/).map(part => part.replace(/^[\s#>*+\-\d.)]+/, "").replace(/[*_`~]/g, "").trim()).find(Boolean) ?? "";
+  return clip(line, 140);
 }

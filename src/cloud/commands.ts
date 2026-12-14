@@ -6,7 +6,7 @@ import type { GatewayStore, QueueRow } from "./store.js";
 import { CloudEngine, type CloudAction, type Provider } from "./engine.js";
 import { GitHubError, githubSlug } from "./catalog.js";
 import { gatewayHealth } from "./bridge.js";
-import { enqueueTelegram, enqueueText, telegramFailure, TerminalError, type TelegramCall } from "./telegram.js";
+import { enqueueTelegram, enqueueText, telegramFailure, telegramFeatureAvailable, TerminalError, type TelegramCall } from "./telegram.js";
 import { createWorkspace, getWorkspace, getWorkspaceByThreadId, getWorkspaceMessageTarget, getRetiredWorkspace, getAllWorkspacesForChat,
   getRepoTopicByThreadId, updateWorkspaceThreadId, getDecision, answerDecision, getPendingDecisionsForChat, linkTelegramMessage } from "../store/queries.js";
 import { transcribeVoiceMessage } from "../bot/ai-router.js";
@@ -17,6 +17,9 @@ import type { ConductorApiProject } from "../integrations/conductor-api.js";
 import type { RepoTopic, Workspace } from "../types/index.js";
 import type { LaneStateStore } from "../lanes/state-store.js";
 import { approvalMessageFrom, isRelayed, isWithheldApprovalMessage, laneApprovals, takeWithheldApprovalText, type ApprovalChat } from "../bot/lane-approvals.js";
+import { MissionControl, type MissionContext, type Wizard } from "./mission.js";
+import { helpText } from "./registry.js";
+import { providerLabel } from "./models.js";
 
 /** Telegram stamps `date` in seconds; one pasted list lands inside this window. */
 const BURST_SECONDS = 2;
@@ -62,7 +65,9 @@ const SHORTCUTS = new Set(["ship", "qa", "investigate", "retro", "health", "chec
 const RETIRED = "That workspace is no longer in Conductor, so your message was not sent anywhere. Start new work with /run <project> <task>.";
 /** Short spellings for skills whose own name is a mouthful to type on a phone. */
 const COMMAND_ALIASES: Record<string, string> = { land: "land_and_deploy", document: "document_release" };
-const HELP = "/projects or /repos — list Conductor repositories\n/run <project> <task> — start a task\n/link [project] — show or change which project a repo topic routes to\n/sync — refresh cloud workspace topics\n/send [workspace] <message> — follow up\n/review [PR number or URL] — native review in a separate thread\n/threads — list or select a thread\n/threads new <prompt> — start a thread\n/workspaces, /status, /ping — progress and health\n/prs — PR status\n/decisions — unanswered questions\n/stop, /archive — stop work\n/rename, /renamethread — rename\nReply to a forwarded message or use its workspace topic to target it. Photos, videos, files, and voice notes are supported.";
+const HELP = helpText();
+/** Mission Control commands that act on one workspace: its topic, a reply to its message, or its name. */
+const WORKSPACE_CONTROLS = ["cancel", "sleep", "resume", "preview", "sections", "files"];
 
 interface MediaFile { fileId: string; fileName: string; voice: boolean }
 
@@ -117,9 +122,14 @@ export class CloudCommands {
   /** The durable lanes state connection; tests replace it. */
   openLaneStore: (() => Promise<LaneStateStore>) | undefined;
 
+  /** Dashboard, cards, buttons and guided launches. */
+  readonly mission: MissionControl;
+
   constructor(readonly store: GatewayStore, readonly engine: CloudEngine, readonly telegram: TelegramCall,
     readonly ownerChatId: string, readonly ownerUserId?: string, readonly syncChatId?: string,
-    readonly syncInput: "all" | "commands" = "all") {}
+    readonly syncInput: "all" | "commands" = "all") {
+    this.mission = new MissionControl(store, engine, telegram, { ownerChatId, ownerUserId, syncChatId });
+  }
 
   async handle(row: QueueRow): Promise<void> {
     const update = JSON.parse(row.payload);
@@ -278,13 +288,30 @@ export class CloudCommands {
     const typed = match?.[1]?.toLowerCase();
     const command = (typed && COMMAND_ALIASES[typed]) ?? typed;
     let args = match?.[3]?.trim() ?? "";
-    if (command === "ping") { const health = gatewayHealth(this.store); enqueueText(this.store, `${row.id}:reply`, chatId, `Gateway online · ${health.ready ? "ready" : "recovering"}\n${JSON.stringify(health.checks)}${this.githubNote()}`, {threadId, priority: 0, silent: true}); return; }
+    if (command === "ping") {
+      const health = gatewayHealth(this.store);
+      // What the gateway can use right now: Conductor's hosted MCP server, and the newer Telegram features.
+      const features = Object.fromEntries((["rich", "widget", "draft"] as const).map(feature => [feature, telegramFeatureAvailable(this.store, feature)]));
+      enqueueText(this.store, `${row.id}:reply`, chatId, `Gateway online · ${health.ready ? "ready" : "recovering"}\n${JSON.stringify({ ...health.checks, conductorMcp: this.engine.reads.status(), telegram: features })}${this.githubNote()}`, {threadId, priority: 0, silent: true});
+      return;
+    }
     if (command === "sync") {
       if (!this.syncChatId) { reply("Cloud workspace sync needs TELEGRAM_CLOUD_SYNC_CHAT_ID set to a forum group."); return; }
       this.store.set("cloud-sync-after", 0);
       reply("Cloud workspace sync requested. Existing workspace topics will be reused."); return;
     }
+    const mission = (overrides: Partial<MissionContext> = {}): MissionContext => ({ chatId, threadId, rowId: row.id, via: "command",
+      userId: from?.id === undefined ? undefined : String(from.id), target, sessionId: sessionId ?? undefined,
+      telegramMessageId: String(msg.message_id), ...overrides });
+    // In the bot's private chat, /start opens Mission Control.
+    if (command === "start" && msg.chat?.type === "private") { await this.mission.command("home", "", mission()); return; }
+    if (command === "setup" && /^topics\b/i.test(args)) { await this.setupTopics(chatId, reply); return; }
     if (["help", "start", "setup"].includes(command ?? "")) { reply(HELP); return; }
+    if (command && ["home", "dashboard", "inbox", "activity", "models", "workspaces", "new"].includes(command)) {
+      // A repository topic's /new starts in the project the topic routes to.
+      const linked = command === "new" && !target && threadId && !args ? this.store.get<string>(topicProjectKey(chatId, threadId)) : undefined;
+      if (await this.mission.command(command, linked ?? args, mission())) return;
+    }
     if (command === "lanes") {
       if (process.env.LANES_STATE_BACKEND !== "http") { reply("The independent lanes worker needs its HTTP state connection configured."); return; }
       const {handleDurableLanes} = await import("../bot/durable-lanes-command.js");
@@ -325,6 +352,9 @@ export class CloudCommands {
       this.linkRepoTopic(chatId, threadId!, project.id);
       reply(`${topic.repoName} routes to ${projectLabel(project)}. Send a message here to start a new workspace in it.`); return;
     }
+    if (command === "status" && target && (this.store.binding(target.id) || target.repoPath.startsWith("conductor-project:"))) {
+      await this.mission.run({ k: "card", w: target.id }, mission()); return;
+    }
     if (["workspaces", "status", "prs", "ship_status"].includes(command ?? "")) {
       const rows = getAllWorkspacesForChat(chatId, -1);
       if (command === "prs" || command === "ship_status") {
@@ -349,6 +379,7 @@ export class CloudCommands {
       reply(getPendingDecisionsForChat(chatId, 100).map(d => `${d.id}. ${d.question}\nReply to its original message or use /answer ${d.id} <answer>.`).join("\n\n") || "No pending questions."); return;
     }
     const answerId = command === "answer" ? Number(args.split(/\s+/)[0]) : msg.reply_to_message ? this.store.decisionForMessage(chatId, msg.reply_to_message.message_id) : undefined;
+    if (command === "answer" && !(Number.isInteger(answerId) && answerId! > 0)) { reply("Usage: /answer <question number> <answer>. /decisions lists the open questions."); return; }
     if (answerId) {
       const decision = getDecision(answerId);
       if (decision && getWorkspace(decision.workspaceId)?.telegramChatId === chatId) {
@@ -362,6 +393,7 @@ export class CloudCommands {
         if (!decision.answeredAt) answerDecision(answerId, answer);
         reply(decision.answeredAt ? "This question was already answered." : "Answer recorded."); return;
       }
+      if (command === "answer") { reply(`There is no question ${answerId} here. /decisions lists the open questions.`); return; }
     }
 
     if (command && !["run", "cloud"].includes(command)) {
@@ -370,15 +402,30 @@ export class CloudCommands {
       if (candidates.length > 1) { reply("Workspace name is ambiguous. Use its workspace ID."); return; }
       if (candidates.length === 1) { target = candidates[0]; args = args.slice(head!.length).trimStart(); sessionId = undefined; }
     }
+    if (command === "restore") {
+      const named = args.match(/^\S+/)?.[0];
+      const archived = named ? this.archivedWorkspace(chatId, named) : retiredHere() ?? (target?.archivedAt ? target : undefined);
+      if (!archived) {
+        reply(named ? "No archived workspace by that name or ID here. /workspaces archived lists them." : "Use /restore in an archived workspace's topic, reply to one of its messages, or name it: /restore <workspace>.");
+        return;
+      }
+      await this.mission.command("restore", "", mission({ target: archived, sessionId: undefined })); return;
+    }
     const historicalTarget = target && !this.store.binding(target.id) && target.conductorBackendKind !== "cloud-api" &&
       !target.repoPath.startsWith("conductor-project:");
-    if (historicalTarget && (!command || ["threads", "stop", "archive", "rename", "renamethread", "review", "send"].includes(command) || SHORTCUTS.has(command))) {
+    if (historicalTarget && (!command || ["threads", "stop", "archive", "rename", "renamethread", "review", "send", ...WORKSPACE_CONTROLS].includes(command) || SHORTCUTS.has(command))) {
       reply("This is preserved historical work with no Conductor Cloud session. Use /repos, then /run <project ID> <task> to start new work. Your message was not sent."); return;
+    }
+    if (WORKSPACE_CONTROLS.includes(command ?? "")) {
+      const gone = target ? undefined : retiredHere();
+      if (gone && command !== "sections") { reply(RETIRED, "reply", undefined, gone.id); return; }
+      await this.mission.command(command!, args, mission()); return;
     }
     if (command === "threads") {
       if (!target) { const gone = retiredHere(); reply(gone ? RETIRED : "Use /threads inside a workspace topic or reply to its message.", "reply", undefined, gone?.id); return; }
       const binding = this.store.binding(target.id);
       if (!binding) { reply("This is historical local work. Start a cloud task with /run first."); return; }
+      if (/^archived$/i.test(args)) { await this.mission.run({ k: "threads", w: target.id, arc: true }, mission()); return; }
       if (args.startsWith("new ") || (args === "new" && media)) {
         const action: CloudAction = { type: "thread", trackedId: target.id, prompt: args.slice(4), statusId, telegramMessageId: String(msg.message_id) };
         this.enqueueTurn(reply, "New thread queued.", `${row.id}:thread`, action,
@@ -410,6 +457,21 @@ export class CloudCommands {
     /** The project a new workspace starts in, when this message starts one. */
     let launchProject: ConductorApiProject | undefined;
     let prompt = command ? args : raw;
+    // A guided launch from Mission Control takes this message as its task, unless it answers a specific message.
+    const wizard: Wizard | undefined = !command && !replyTarget ? this.mission.takeWizard(chatId, threadId, row.id) : undefined;
+    if (wizard?.kind === "thread") {
+      const ws = wizard.trackedId ? getWorkspace(wizard.trackedId) : undefined;
+      if (!ws || ws.archivedAt || !this.store.binding(ws.id)) { reply("That workspace is no longer available, so no agent was started."); return; }
+      linkTelegramMessage(chatId, String(msg.message_id), ws.id);
+      const action: CloudAction = { type: "thread", trackedId: ws.id, prompt, provider: wizard.provider, statusId, telegramMessageId: String(msg.message_id) };
+      this.enqueueTurn(reply, `New agent queued: ${providerLabel(wizard.provider)}.`, `${row.id}:thread`, action, media ? { ...media, chatId, threadId } : undefined, row.id);
+      return;
+    }
+    if (wizard?.kind === "workspace") {
+      launchProject = (await this.engine.catalog.projects()).find(p => p.id === wizard.projectId);
+      if (!launchProject) { reply("That project is no longer in Conductor, so nothing was started. Send /new to choose another."); return; }
+      target = undefined; sessionId = undefined;
+    }
     if (["run", "cloud"].includes(command ?? "")) {
       const projectInput = args.match(/^\S+/)?.[0];
       prompt = projectInput ? args.slice(projectInput.length).trimStart() : "";
@@ -418,13 +480,13 @@ export class CloudCommands {
       catch (error) { reply(error instanceof Error ? error.message : "Repository unavailable"); return; }
       launchProject = chosen; target = undefined; sessionId = undefined;
     }
-    const repoTopic = !target && threadId ? getRepoTopicByThreadId(chatId, threadId) : undefined;
+    const repoTopic = !target && threadId && !wizard ? getRepoTopicByThreadId(chatId, threadId) : undefined;
     // A message addressed to work that is gone is answered. Routed, it would be handed to other work on a guess, and
     // the owner asked to confirm a target they never meant. A reply to one of its messages addresses it anywhere, even
     // where other work now lives; so does the topic that was its own. A repository topic outlives the work it carries,
     // so a plain message there still starts new work, and /run starts new work wherever it is sent. The answer is
     // about that work: a reply to it is answered the same way, and it is never left waiting on a topic that is closed.
-    const gone = !target && !chosen ? retiredHere() : undefined;
+    const gone = !target && !chosen && !wizard ? retiredHere() : undefined;
     if (gone) { reply(RETIRED, "reply", undefined, gone.id); return; }
     let linked = ""; let adopted = false;
     if (repoTopic) {
@@ -473,7 +535,7 @@ export class CloudCommands {
         this.store.set(`update-workspace:${row.id}`, target.id);
         // The workspace lives in the topic its task was sent from: one topic, one workspace. In the synced group that
         // topic takes the owner's input at once, so the launch can be stopped from where it was started.
-        if (threadId) updateWorkspaceThreadId(target.id, threadId);
+        if (threadId && !wizard) updateWorkspaceThreadId(target.id, threadId);
         if (chatId === this.syncChatId) this.store.set(`cloud-synced:${target.id}`, true);
         adopted = !!repoTopic;
       })();
@@ -485,11 +547,31 @@ export class CloudCommands {
     // message in its topic launches it rather than dying on an empty project.
     const pinned = target.repoPath.startsWith("conductor-project:") ? target.repoPath.slice("conductor-project:".length) : undefined;
     const action: CloudAction = { type: this.store.binding(target.id) ? "send" : "launch", trackedId: target.id, sessionId,
-      projectId: launchProject?.id ?? pinned, prompt, statusId, telegramMessageId: String(msg.message_id) };
+      projectId: launchProject?.id ?? pinned, prompt, statusId, telegramMessageId: String(msg.message_id),
+      ...(wizard ? { provider: wizard.provider } : {}) };
     const received = files.length > 1 ? `${files.length} attachments received. Preparing them for Conductor.` : "Attachment received. Preparing it for Conductor.";
-    this.enqueueTurn(reply, (media ? received : "Task received and queued.") + linked +
+    this.enqueueTurn(reply, (media ? received : "Task received and queued.") + (wizard ? ` Model: ${providerLabel(wizard.provider)}.` : "") + linked +
       (adopted ? "\n\nThis topic now follows that workspace. Later messages continue it; /run <project> <task> starts new work here." : ""),
       `${row.id}:action`, action, media ? { ...media, chatId, threadId } : undefined, row.id);
+  }
+
+  /** An archived workspace of this chat, named exactly or by ID. Ambiguity is no match. */
+  private archivedWorkspace(chatId: string, named: string): Workspace | undefined {
+    const rows = this.store.db.prepare(`SELECT id FROM workspaces WHERE archived_at IS NOT NULL AND telegram_chat_id=?
+      AND (id=? OR name=? OR conductor_workspace_name=?) ORDER BY archived_at DESC LIMIT 2`).all(chatId, named, named, named) as Array<{ id: string }>;
+    return rows.length === 1 ? getWorkspace(rows[0].id) : undefined;
+  }
+
+  /**
+   * Turns on topics in the bot's private chat, so each new workspace gets its own conversation there, listed in a
+   * sidebar. Only an explicit /setup topics does this; work already running keeps its place.
+   */
+  private async setupTopics(chatId: string, reply: (text: string) => void): Promise<void> {
+    if (!/^[1-9]\d*$/.test(chatId)) { reply("Topics for workspaces are set up in the bot's private chat. In a group, make it a forum instead."); return; }
+    try { await this.telegram("setMySettings", { has_topics_enabled: true, has_topic_sidebar: true }); }
+    catch (error) { reply(`Telegram did not turn topics on: ${telegramFailure(error).description}`); return; }
+    this.store.set("private-topics", true);
+    reply("Workspace topics are on. New work opens its own topic here, listed in the sidebar. Existing work stays where it is.");
   }
 
   /** Repositories the gateway's GitHub token cannot read. An outage or a rate limit leaves a repository unchecked rather than accused. */

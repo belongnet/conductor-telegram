@@ -15,6 +15,25 @@ import { CloudRouter } from "./router.js";
 import { CloudPoller } from "./poller.js";
 import {restoreLegacyOperations} from "./legacy.js";
 import {CloudWorkspaceSync} from "./sync.js";
+import { menuCommands } from "./registry.js";
+import { pruneActivity } from "./activity.js";
+
+/**
+ * Telegram features the gateway uses where Telegram offers them. Each is on unless its variable says `off`; a client or
+ * server without one falls back on its own, so these exist for operators who want the plainer behavior anyway.
+ */
+export function applyTelegramFeatures(store: GatewayStore, env: NodeJS.ProcessEnv = process.env): void {
+  const on = (name: string): boolean => env[name]?.trim().toLowerCase() !== "off";
+  const rich = on("TELEGRAM_RICH_MESSAGES");
+  store.set("telegram-rich-replies", rich);
+  store.set("telegram-progress-drafts", rich && on("TELEGRAM_PROGRESS_DRAFTS"));
+  store.set("telegram-widgets", on("TELEGRAM_WIDGETS"));
+  store.set("telegram-ephemeral", on("TELEGRAM_EPHEMERAL"));
+  store.set("telegram-control-cards", on("TELEGRAM_CONTROL_CARDS"));
+  for (const [feature, enabled] of [["rich", rich], ["widget", on("TELEGRAM_WIDGETS")], ["draft", rich && on("TELEGRAM_PROGRESS_DRAFTS")]] as const) {
+    if (enabled) store.clear(`telegram-disabled:${feature}`); else store.set(`telegram-disabled:${feature}`, true);
+  }
+}
 
 export function acquireGatewayLease(store: GatewayStore, owner: string, now = Date.now()): boolean {
   return store.db.transaction(() => {
@@ -116,6 +135,11 @@ export async function startCloudGateway(): Promise<void> {
   engine.useHostedMcp(mcp);
   restoreLegacyOperations(engine);
   const commands = new CloudCommands(store, engine, call, ownerChatId, process.env.OWNER_USER_ID, syncChatId, syncInput as "all" | "commands");
+  applyTelegramFeatures(store);
+  // The command menu comes from the same registry as /help. A refusal leaves the previous menu in place.
+  if (process.env.TELEGRAM_COMMAND_MENU?.trim().toLowerCase() !== "off") {
+    await rawCall("setMyCommands", { commands: menuCommands() }).catch(() => store.set("command-menu-error", Date.now()));
+  }
   const sync = syncChatId ? new CloudWorkspaceSync(engine, syncChatId) : undefined;
   store.set("cloud-sync-input", syncInput);
   store.set("cloud-sync-enabled", !!sync);
@@ -128,6 +152,9 @@ export async function startCloudGateway(): Promise<void> {
     actions: new QueueDispatcher(store, ["cloud"], row => engine.action(row)),
     media: new QueueDispatcher(store, ["media"], row => commands.media(row), 1),
     router: new QueueDispatcher(store, ["route"], row => router.route(row), 1),
+    // Widget requests must be answered within 15 seconds, and buttons are answered in place: neither waits on commands.
+    widgets: new QueueDispatcher(store, ["widget"], row => commands.mission.widget(row), 2),
+    interactions: new QueueDispatcher(store, ["interaction"], row => commands.mission.interaction(row), 2),
   };
   const server = startBridge(bridge, Number(process.env.TELEGRAM_BRIDGE_PORT ?? "8787"), process.env.TELEGRAM_BRIDGE_HOST ?? "127.0.0.1");
   server.on("error", () => abort.abort());
@@ -152,12 +179,15 @@ export async function startCloudGateway(): Promise<void> {
       loop("cloud-actions", 250, () => dispatchers.actions.tick()),
       loop("media", 500, () => dispatchers.media.tick()),
       loop("router", 1000, () => dispatchers.router.tick()),
+      loop("widgets", 100, () => dispatchers.widgets.tick()),
+      loop("interactions", 100, () => dispatchers.interactions.tick()),
+      loop("mission", 5000, () => commands.mission.tick()),
       loop("delivery", 100, () => delivery.tick()),
       loop("events", 1000, () => { engine.events(); reportBlocked(store, ownerChatId); }),
       loop("cloud-poller", 1000, () => poller.tick()),
       loop("cloud-sync", 1000, () => sync?.tick()),
       loop("cloud-access", 60_000, async () => { await fencedApi.getIdentity(); store.set("cloud-access-last-success", Date.now()); }),
-      loop("retention", 3600_000, () => { bridge.prune(); store.pruneTurnState(ALBUM_JOIN_MS); }),
+      loop("retention", 3600_000, () => { bridge.prune(); store.pruneTurnState(ALBUM_JOIN_MS); commands.mission.prune(); pruneActivity(store); }),
     ]);
   } catch (error) {
     // An operator asked this process to stop. Whichever fenced call lost the race to the

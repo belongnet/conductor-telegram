@@ -2,6 +2,7 @@ import type { GatewayStore, QueueRow } from "./store.js";
 import { linkTelegramMessage, updateWorkspaceThreadId, getWorkspace, getWorkspaceByThreadId } from "../store/queries.js";
 import type { Workspace } from "../types/index.js";
 import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { escHtml, markdownToTelegramChunks, telegramReplyText } from "../bot/format.js";
 import {ConductorApiError} from "../integrations/conductor-api.js";
 import { clip } from "./names.js";
@@ -22,6 +23,28 @@ export interface TelegramJob {
   about?: string;
   /** A retirement notice was queued before the workspace became terminal and may finish delivery afterward. */
   allowRetired?: boolean;
+  /**
+   * A newer Telegram feature this job needs. When Telegram says it has no such method, that is remembered and every
+   * later job of the feature goes straight to its fallback, so an older or unusual client never costs a retry each.
+   */
+  feature?: TelegramFeature;
+  /** What is sent instead when Telegram refuses this job: a rich message as HTML text, a widget as its card. */
+  fallback?: TelegramJob;
+  /** A temporary message, such as a progress draft, is dropped rather than delivered late. */
+  expiresAt?: number;
+  /** The rest of a fallback that takes more than one message, queued behind it when it is used. */
+  followUps?: TelegramJob[];
+}
+export type TelegramFeature = "rich" | "widget" | "draft";
+/** Telegram's own word that a method does not exist here. Any other refusal is about this one message. */
+const MISSING_METHOD = /^(?:Not Found|method not found|unknown method)|METHOD_INVALID|not implemented/i;
+const FEATURE_RECHECK_MS = 6 * 3600_000;
+
+/** Whether Telegram has said it cannot take this feature, recently enough to skip asking again. */
+export function telegramFeatureAvailable(store: GatewayStore, feature: TelegramFeature, now = Date.now()): boolean {
+  // The operator can switch a feature off; Telegram can say it has no such method.
+  if (store.get<boolean>(`telegram-disabled:${feature}`)) return false;
+  return (store.get<number>(`telegram-unsupported:${feature}`) ?? 0) <= now;
 }
 /** An edit waits this long for its acknowledgement before it is delivered as a message instead. */
 const STATUS_ANCHOR_WAIT_MS = 300_000;
@@ -90,9 +113,29 @@ export function statusCardSeen(store: GatewayStore, anchor: QueueRow, ws: Worksp
   return inTopic && now - anchor.created_at <= ATTENTION_AFTER_MS;
 }
 
+const RICH_TEXT_LIMIT = 30_000;
+
+/**
+ * An agent's answer as one rich message where Telegram can draw it, with the usual HTML parts as its fallback. Tables,
+ * task lists and code blocks then read as written instead of being flattened.
+ */
+export function richReplyJob(store: GatewayStore, chatId: string, markdown: string, parts: TelegramJob[]): TelegramJob | undefined {
+  if (!parts.length || markdown.length > RICH_TEXT_LIMIT || !telegramFeatureAvailable(store, "rich")) return undefined;
+  const [first, ...rest] = parts;
+  const { text: _text, parse_mode: _mode, link_preview_options: _preview, reply_markup: _markup, ...payload } = first.payload;
+  const lastMarkup = (rest.length ? rest[rest.length - 1] : first).payload.reply_markup;
+  return {
+    ...first,
+    method: "sendRichMessage",
+    feature: "rich",
+    payload: { ...payload, chat_id: chatId, rich_message: { markdown }, ...(lastMarkup ? { reply_markup: lastMarkup } : {}) },
+    fallback: { ...first, ...(rest.length ? { followUps: rest } : {}) },
+  };
+}
+
 /** Agent Markdown is rendered before splitting; control messages stay literal. */
 export function enqueueText(store: GatewayStore, id: string, chatId: string, text: string,
-  options: { threadId?: number | null; workspaceId?: string; sessionId?: string; decisionId?: number; replyMarkup?: unknown; priority?: number; markdown?: boolean; silent?: boolean; about?: string; allowRetired?: boolean } = {}): void {
+  options: { threadId?: number | null; workspaceId?: string; sessionId?: string; decisionId?: number; replyMarkup?: unknown; priority?: number; markdown?: boolean; silent?: boolean; about?: string; allowRetired?: boolean; rich?: boolean } = {}): void {
   const chunks: string[] = [];
   if (options.markdown) {
     text = telegramReplyText(text);
@@ -107,14 +150,18 @@ export function enqueueText(store: GatewayStore, id: string, chatId: string, tex
     }
     if (current) chunks.push(current);
   }
-  chunks.forEach((chunk, i) => enqueueTelegram(store, `${id}:${i}`, {
+  const parts: TelegramJob[] = chunks.map((chunk, i) => ({
     method: "sendMessage",
     payload: { chat_id: chatId, text: chunk, parse_mode: "HTML", link_preview_options: {is_disabled: true},
       ...(options.threadId ? { message_thread_id: options.threadId } : {}),
       ...(options.silent ? { disable_notification: true } : {}),
       ...(i === chunks.length - 1 && options.replyMarkup ? { reply_markup: options.replyMarkup } : {}) },
     workspaceId: options.workspaceId, sessionId: options.sessionId, decisionId: options.decisionId, about: options.about, allowRetired: options.allowRetired,
-  }, options.priority));
+  }));
+  // Rich replies are switched on by the runtime, so a gateway that has not opted in sends exactly what it always did.
+  const rich = options.markdown && options.rich !== false && store.get<boolean>("telegram-rich-replies") ? richReplyJob(store, chatId, text, parts) : undefined;
+  if (rich) { enqueueTelegram(store, `${id}:0`, rich, options.priority); return; }
+  parts.forEach((job, i) => enqueueTelegram(store, `${id}:${i}`, job, options.priority));
 }
 
 /**
@@ -145,20 +192,51 @@ function enqueueEdit(store: GatewayStore, id: string,
   })();
 }
 
+/** A draft lives about 30 seconds in Telegram; one older than this is not worth showing. */
+const DRAFT_TTL_MS = 20_000;
+
+/**
+ * Progress in a private chat is a temporary draft: Telegram shows it for about 30 seconds, then it is gone, and the
+ * final answer arrives as a message of its own. Nothing pretends to stream: each draft is one real progress update.
+ */
+function enqueueDraft(store: GatewayStore, id: string, turnKey: string, chatId: string, text: string,
+  options: {workspaceId: string; sessionId: string; threadId?: number | null}): void {
+  const draftId = (parseInt(createHash("sha256").update(turnKey).digest("hex").slice(0, 8), 16) % 2_147_483_646) + 1;
+  const conversation = `${chatId}:${options.threadId ?? 0}`;
+  store.db.transaction(() => {
+    if (store.row(id)) return;
+    // Only the newest update of a turn matters; an older one still waiting is dropped.
+    const waiting = store.db.prepare("SELECT id FROM gateway_queue WHERE kind='telegram' AND state='pending' AND json_extract(payload,'$.method')='sendRichMessageDraft' AND json_extract(payload,'$.payload.draft_id')=?")
+      .all(draftId) as Array<{id: string}>;
+    for (const prior of waiting) store.finish(prior.id, { supersededBy: id });
+    store.enqueue("telegram", conversation, {
+      method: "sendRichMessageDraft", feature: "draft", expiresAt: Date.now() + DRAFT_TTL_MS,
+      payload: { chat_id: Number(chatId), draft_id: draftId, rich_message: { markdown: text },
+        ...(options.threadId ? { message_thread_id: options.threadId } : {}) },
+      workspaceId: options.workspaceId, sessionId: options.sessionId,
+    } satisfies TelegramJob, id, 10);
+  })();
+}
+
 /** One quiet progress bubble per short turn update, with paced, coalesced edits and durable receipts. */
 export function enqueueProgress(store: GatewayStore, id: string, turnKey: string, chatId: string, text: string,
   options: {workspaceId: string; sessionId: string; threadId?: number | null}): void {
   text = telegramReplyText(text);
   if (!text) return;
+  if (/^[1-9]\d*$/.test(chatId) && store.get<boolean>("telegram-progress-drafts") && telegramFeatureAvailable(store, "draft")
+    && telegramFeatureAvailable(store, "rich") && text.length <= RICH_TEXT_LIMIT) {
+    enqueueDraft(store, `${id}:draft`, turnKey, chatId, text, options);
+    return;
+  }
   const chunks = markdownToTelegramChunks(text);
   // Long progress reports remain complete, using the normal multi-message path.
-  if (chunks.length !== 1) { enqueueText(store, id, chatId, text, {...options, markdown: true, silent: true}); return; }
+  if (chunks.length !== 1) { enqueueText(store, id, chatId, text, {...options, markdown: true, silent: true, rich: false}); return; }
   store.db.transaction(() => {
     const key = `telegram-progress:${turnKey}`;
     const prior = store.get<{anchorId: string; text: string}>(key);
     if (prior?.text === chunks[0]) return;
     if (!prior) {
-      enqueueText(store, id, chatId, text, {...options, markdown: true, silent: true});
+      enqueueText(store, id, chatId, text, {...options, markdown: true, silent: true, rich: false});
       store.set(key, {anchorId: `${id}:0`, text: chunks[0], updatedAt: Date.now()});
     } else {
       enqueueEdit(store, `${id}:edit`, {...options, chatId, anchorId: prior.anchorId, text: chunks[0]}, 10);
@@ -185,6 +263,12 @@ export class TelegramDelivery {
     const row = this.store.claim(["telegram"], 1, now)[0];
     if (!row) { this.store.set("delivery-last-success", now); return; }
     const job = JSON.parse(row.payload) as TelegramJob;
+    if (job.expiresAt && now > job.expiresAt) { this.store.finish(row.id, { suppressed: "Expired before delivery" }); return; }
+    if (job.feature && !telegramFeatureAvailable(this.store, job.feature, now)) {
+      if (job.fallback) this.substitute(row, job.fallback, `Telegram ${job.feature} unavailable`);
+      else this.store.finish(row.id, { suppressed: `Telegram ${job.feature} unavailable` });
+      return;
+    }
     const chatKey = `telegram-chat-after:${job.payload.chat_id}`;
     const wait = (this.store.get<number>(chatKey) ?? 0) - now;
     if (wait > 0) { this.store.retry(row.id, "paced", wait); return; }
@@ -282,6 +366,14 @@ export class TelegramDelivery {
         })();
         return;
       }
+      const topicGone = /message thread not found|message_thread_not_found|topic_deleted|TOPIC_ID_INVALID|TOPIC_CLOSED/i.test(failure.description);
+      if (job.feature && !topicGone && (MISSING_METHOD.test(failure.description) || (failure.permanent && !/chat not found|bot was blocked|kicked/i.test(failure.description)))) {
+        // A missing method is the client's limit and is remembered; any other refusal is this message's alone.
+        if (MISSING_METHOD.test(failure.description)) this.store.set(`telegram-unsupported:${job.feature}`, Date.now() + FEATURE_RECHECK_MS);
+        if (job.fallback) this.substitute(row, job.fallback, failure.description);
+        else this.store.finish(row.id, { suppressed: failure.description });
+        return;
+      }
       // The card was deleted or cannot be edited; its state still has to reach the topic.
       if (job.method === "editMessageText" && failure.permanent) { this.fallback(row, job, failure.description); return; }
       const topicOf = job.workspaceId ?? job.about;
@@ -316,6 +408,18 @@ export class TelegramDelivery {
     }
   }
 
+  /** Rewrite the durable row to its fallback, so a restart delivers what Telegram can take. */
+  private substitute(row: QueueRow, fallback: TelegramJob, reason: string): void {
+    this.store.assertWriter?.();
+    const { followUps, ...first } = fallback;
+    this.store.db.transaction(() => {
+      this.store.db.prepare("UPDATE gateway_queue SET payload=? WHERE id=?").run(JSON.stringify(first), row.id);
+      // Later rows of the same lane are delivered after this one, so the parts keep their order.
+      followUps?.forEach((job, i) => this.store.enqueue("telegram", row.conversation, job, `${row.id}:part:${i + 1}`, row.priority));
+      this.store.retry(row.id, reason, 0);
+    })();
+  }
+
   /** Rewrite the durable row so a restart delivers the message, not another doomed edit. */
   private fallback(row: QueueRow, job: TelegramJob, reason: string): void {
     this.store.assertWriter?.();
@@ -329,7 +433,7 @@ export async function ingestTelegram(store: GatewayStore, call: TelegramCall, si
   while (!signal.aborted) {
     try {
       const updates = await call("getUpdates", { offset: store.get<number>("telegram-offset") ?? 0, timeout: 30,
-        allowed_updates: ["message", "callback_query"] });
+        allowed_updates: ["message", "callback_query", "widget_query", "shared_widget_query"] });
       store.ingest(updates);
       store.set("ingestion-last-success", Date.now());
     } catch (error) {
