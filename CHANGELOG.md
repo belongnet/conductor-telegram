@@ -24,6 +24,7 @@ All notable changes to conductor-telegram are documented here.
 
 ### Fixed
 - Sleep waits for submissions already in flight, suppresses older pending work and preserves later messages. A retried cancellation checks the original turn. Old thread choices expire when a workspace stops or is archived.
+- Discovery can link a workspace when an idle thread lacks model information and another thread has a known model. Replies stay tied to their original thread.
 - Linking a workspace records native completions without starting recovery for app-created work. A manually linked group topic accepts messages immediately.
 - Choosing or canceling a launch or confirmation retires its other buttons. Canceling a guided launch restores the live workspace card. Model lists respect the enabled providers, even during an outage.
 - Activity and Done today count busy workspaces correctly. Thread controls page through both open and archived threads. Private-topic widgets, synced-group decisions, long questions and fallback cards retain their context.

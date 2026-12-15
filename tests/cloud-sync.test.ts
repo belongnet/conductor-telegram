@@ -63,6 +63,46 @@ test("discovery attaches one topic per native workspace without sending or repla
   assert.equal(JSON.parse(f.store.row("sync-snapshot:native-1:0")!.payload).payload.disable_notification, true);
 }));
 
+test("an idle thread without a model keeps its own context while a known sibling anchors discovery", () => fixture(async f => {
+  delete f.sessions[1].model;
+  await f.sync.sync();
+  assert.equal(f.store.get<{failures: number}>("cloud-sync-status")?.failures, 0);
+  const [{id, binding}] = f.store.bindings();
+  assert.equal(binding.sessionId, "old");
+  assert.equal(binding.model, "fable-5-1");
+  assert.equal(f.store.get(`selected-thread:${id}`), undefined);
+  assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
+  assert.equal(getThreadCursor(id, "old")?.lastForwardedRowid, -1);
+  const intro = JSON.parse(f.store.row("sync-intro:native-1:0")!.payload);
+  assert.match(intro.payload.text, /Current \(unknown model\)/);
+  assert.equal(intro.sessionId, "recent");
+  const snapshot = JSON.parse(f.store.row("sync-snapshot:native-1:0")!.payload);
+  assert.equal(snapshot.sessionId, "recent");
+  assert.match(snapshot.payload.text, /Existing response/);
+  await new CloudWorkspaceSync(f.engine, "-42").sync();
+  assert.equal(f.store.bindings().length, 1);
+  f.engine.queue("plain", {type: "send", trackedId: id, prompt: "continue"});
+  await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  assert.ok(f.store.row("plain:choose-thread:0"));
+  f.engine.queue("reply", {type: "send", trackedId: id, sessionId: "recent", prompt: "continue here"});
+  await assert.rejects(f.engine.action(f.store.row("reply")!), /model is unavailable/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("discovery refuses an unknown working model or a workspace with no known model", () => fixture(async f => {
+  delete f.sessions[1].model;
+  const status = f.api.getSessionStatus;
+  f.api.getSessionStatus = async id => ({...await status(id), status: id === "recent" ? "working" : "idle"});
+  await f.sync.sync();
+  assert.equal(f.store.bindings().length, 0);
+  f.api.getSessionStatus = status;
+  delete f.sessions[0].model;
+  await f.sync.sync();
+  assert.equal(f.store.bindings().length, 0);
+  assert.equal(f.store.get<{failures: number}>("cloud-sync-status")?.failures, 1);
+  assert.equal(f.sends.length, 0);
+}));
+
 test("discovery does not attach a workspace returned outside the authenticated owner", () => fixture(async f => {
   f.store.set("conductor-user-id", "owner");
   f.workspaces[0].creatorId = "someone-else";

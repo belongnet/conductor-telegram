@@ -149,7 +149,11 @@ export async function adoptWorkspace(engine: CloudEngine, remote: ConductorApiWo
   }
   snapshots.sort((a, b) => Number(b.status.status === "working") - Number(a.status.status === "working") ||
     (Date.parse(b.status.updatedAt) || 0) - (Date.parse(a.status.updatedAt) || 0) || a.session.id.localeCompare(b.session.id));
-  const selected = snapshots[0];
+  // Conductor can omit both model fields on an idle thread that still has a transcript.
+  // Keep its replies attached to that thread. Only the workspace binding needs a known provider.
+  const context = snapshots[0];
+  const selected = snapshots.find(({session, status}) =>
+    status.status !== "idle" || session.model || session.resolvedModel) ?? context;
   const provider = nativeSessionProvider(selected.session);
   // Network reads can overlap a gateway launch. Recheck the canonical identity before inserting.
   if (store.bindings().some(({binding}) => binding.workspaceId === remote.id)) return undefined;
@@ -176,10 +180,11 @@ export async function adoptWorkspace(engine: CloudEngine, remote: ConductorApiWo
         sentAt: Number.isFinite(sentAt) ? sentAt : Date.now() });
     }
     options.topic(ws.id, name);
+    const model = context.session.model ?? context.session.resolvedModel ?? "unknown model";
     engine.notify(`sync-intro:${remote.id}`, ws.id,
-      `Connected to ${name}\n${remote.deepLink}\n\nLatest context: ${threadName(selected.session.name, selected.session.id)} (${provider.model})\n${options.guidance}\nExisting work continues unchanged.`, selected.session.id, {silent: true});
-    const latest = [...selected.tail].reverse().find(m => transcriptText(m));
-    if (latest) engine.notify(`sync-snapshot:${remote.id}`, ws.id, `Latest Conductor reply\n\n${transcriptText(latest)}`, selected.session.id, {silent: true});
+      `Connected to ${name}\n${remote.deepLink}\n\nLatest context: ${threadName(context.session.name, context.session.id)} (${model})\n${options.guidance}\nExisting work continues unchanged.`, context.session.id, {silent: true});
+    const latest = [...context.tail].reverse().find(m => transcriptText(m));
+    if (latest) engine.notify(`sync-snapshot:${remote.id}`, ws.id, `Latest Conductor reply\n\n${transcriptText(latest)}`, context.session.id, {silent: true});
     return ws.id;
   })();
 }
