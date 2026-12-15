@@ -378,9 +378,9 @@ test("a late item of an album that opened a new thread joins that thread's works
   const joined = f.payload("update:3:action");
   assert.equal(joined.type, "send"); assert.equal(joined.trackedId, ws.id);
   assert.equal(f.text("update:3:reply:0"), "Added to the same task.");
-  // An album of videos carries no file the gateway takes, so its thread is queued under its own id. A late caption still finds it.
+  // An album carrying no file the gateway takes queues its thread under its own id. A late caption still finds it.
   const clip = (n: number, extra: Record<string, unknown> = {}) => ({ update_id: n, message: { message_id: 100 + n, chat: { id: -42 }, from: { id: 9 },
-    message_thread_id: 7, media_group_id: "clips", video: { file_id: `clip-${n}` }, ...extra } });
+    message_thread_id: 7, media_group_id: "clips", sticker: { file_id: `clip-${n}` }, ...extra } });
   f.store.ingest([clip(4, { caption: "/threads new check the recordings" }), clip(5)]);
   await f.updates();
   assert.equal(f.payload("update:4:thread").type, "thread");
@@ -827,10 +827,19 @@ test("a control command is only ever the caption the owner led with", () => fixt
   assert.equal(f.store.get(`stop:${ws.id}`), undefined);
 }));
 
-test("an album carrying a file type Telegram sends but the gateway cannot take says so", () => fixture(async f => {
+test("an album of screen recordings travels like photos", () => fixture(async f => {
   f.store.ingest([1, 2].map(n => ({ update_id: n, message: { message_id: 100 + n, chat: { id: -42 }, from: { id: 9 },
-    media_group_id: "album-video", video: { file_id: `video-${n}` } } })));
+    media_group_id: "album-video", video: { file_id: `video-${n}` }, ...(n === 1 ? { caption: "/run long-events why does this flicker" } : {}) } })));
   await f.updates();
-  assert.match(f.text("update:1:reply:0"), /2 files of a type I cannot take yet\. Video is not supported\./);
+  assert.deepEqual(f.payload("update:1:media").files.map((file: any) => [file.fileId, file.fileName, file.voice]),
+    [["video-1", "video-1.mp4", false], ["video-2", "video-2.mp4", false]]);
+  assert.equal(f.payload("update:1:action").type, "launch");
+}));
+
+test("an album carrying something that is not a file says so", () => fixture(async f => {
+  f.store.ingest([1, 2].map(n => ({ update_id: n, message: { message_id: 100 + n, chat: { id: -42 }, from: { id: 9 },
+    media_group_id: "album-odd", sticker: { file_id: `sticker-${n}` } } })));
+  await f.updates();
+  assert.match(f.text("update:1:reply:0"), /2 items I cannot take yet\. Send photos, videos, files, or voice notes\./);
   assert.equal(f.store.row("update:1:action"), undefined);
 }));

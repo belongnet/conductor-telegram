@@ -9,7 +9,7 @@ const MAX_PAGES = 100;
 
 const IdSchema = z.string().min(1);
 
-const ApiMessageSchema = z.object({
+export const ApiMessageSchema = z.object({
   id: IdSchema,
   sessionId: IdSchema,
   sessionIndex: z.number().finite().nonnegative(),
@@ -18,13 +18,13 @@ const ApiMessageSchema = z.object({
   receivedAt: z.string(),
 });
 
-const MessagePageSchema = z.object({
+export const MessagePageSchema = z.object({
   data: z.array(ApiMessageSchema),
   offset: z.number().finite().nonnegative(),
   hasMore: z.boolean(),
 });
 
-const SessionSchema = z.object({
+export const SessionSchema = z.object({
   id: IdSchema,
   deepLink: z.string(),
   name: z.string().optional(),
@@ -36,7 +36,7 @@ const SessionSchema = z.object({
   archivedAt: z.string().nullable().optional(),
 });
 
-const WorkspaceSchema = z.object({
+export const WorkspaceSchema = z.object({
   id: IdSchema,
   name: z.string(),
   createdAt: z.string(),
@@ -44,7 +44,10 @@ const WorkspaceSchema = z.object({
   projectId: z.string().optional(),
   repoUrl: z.string().optional(),
   creatorId: z.string().optional(),
+  creatorName: z.string().optional(),
+  number: z.number().optional(),
   lastActivityAt: z.string().optional(),
+  lifecycleStep: z.string().optional(),
   state: z
     .enum([
       "initializing",
@@ -60,25 +63,25 @@ const WorkspaceSchema = z.object({
   archivedAt: z.string().nullable().optional(),
 });
 
-const SessionPageSchema = z.object({
+export const SessionPageSchema = z.object({
   data: z.array(SessionSchema),
   offset: z.number().finite().nonnegative(),
   hasMore: z.boolean(),
 });
 
-const ProjectSchema = z.object({
+export const ProjectSchema = z.object({
   id: IdSchema,
   name: z.string(),
   gitRemote: z.string(),
 });
 
-const ProjectPageSchema = z.object({
+export const ProjectPageSchema = z.object({
   data: z.array(ProjectSchema),
   offset: z.number().finite().nonnegative(),
   hasMore: z.boolean(),
 });
 
-const WorkspacePageSchema = z.object({
+export const WorkspacePageSchema = z.object({
   data: z.array(WorkspaceSchema),
   offset: z.number().finite().nonnegative(),
   hasMore: z.boolean(),
@@ -90,7 +93,7 @@ const SqlResultSchema = z.object({
   truncated: z.boolean(),
 });
 
-const SessionStatusSchema = z.object({
+export const SessionStatusSchema = z.object({
   workspaceId: IdSchema,
   sessionId: IdSchema,
   status: z.enum(["idle", "working", "error"]),
@@ -100,7 +103,7 @@ const SessionStatusSchema = z.object({
   lastErrorAt: z.string().optional(),
 });
 
-const WorkspaceStatusSchema = z.object({
+export const WorkspaceStatusSchema = z.object({
   workspaceId: IdSchema,
   status: z.enum([
     "initializing",
@@ -121,6 +124,7 @@ const WorkspaceStatusSchema = z.object({
 const MessageCreateSchema = z.object({
   messageId: IdSchema,
   state: z.enum(["queued", "sent"]),
+  deepLink: z.string().optional(),
 });
 
 const SessionCancelSchema = z.object({
@@ -148,13 +152,82 @@ const WorkspaceCreateSchema = z.object({
   deepLink: z.string(),
 });
 
-const IdentitySchema = z.object({
+export const IdentitySchema = z.object({
   userId: IdSchema,
+  name: z.string().optional(),
   email: z.string().optional(),
   organizationId: z.string().optional(),
+  organizationName: z.string().optional(),
   workspaceId: z.string().optional(),
   authMethod: z.enum(["api-key", "access-jwt", "legacy-api-token"]),
   apiKey: z.object({ id: IdSchema }).optional(),
+  requiresToolApprovals: z.boolean().optional(),
+});
+
+const WorkspaceSleepSchema = z.object({
+  workspaceId: IdSchema,
+  status: z.enum(["sleeping", "archived"]),
+});
+
+const WorkspaceUnarchiveSchema = z.object({
+  workspaceId: IdSchema,
+  status: z.literal("ready"),
+});
+
+const SessionUnarchiveSchema = z.object({
+  workspaceId: IdSchema,
+  sessionId: IdSchema,
+  status: z.literal("unarchived"),
+});
+
+export const PreviewSchema = z.object({
+  preview: z.object({ port: z.number().int().min(1).max(65535), url: z.string().url() }).nullable(),
+});
+
+export const SectionSchema = z.object({
+  id: IdSchema,
+  name: z.string(),
+  emoji: z.string().optional(),
+  kind: z.string().optional(),
+  workspaceIds: z.array(z.string()),
+});
+
+export const SectionPageSchema = z.object({
+  data: z.array(SectionSchema),
+  offset: z.number().finite().nonnegative(),
+  hasMore: z.boolean(),
+});
+
+const SectionEnvelopeSchema = z.object({ section: SectionSchema });
+
+const SectionAssignmentSchema = z.object({ ok: z.literal(true) });
+
+export const FavoriteModelSchema = z.object({
+  agent: z.string(),
+  model: z.string(),
+  effort: z.string().optional(),
+  fastMode: z.boolean().optional(),
+});
+
+const FavoriteModelsSchema = z.object({ favoriteModels: z.array(FavoriteModelSchema) });
+
+const AttachmentCreateSchema = z.object({
+  attachment: z.object({ id: IdSchema, path: z.string() }),
+  upload: z.object({
+    url: z.string().url(),
+    headers: z.record(z.string(), z.string()).default({}),
+    expiresAt: z.string(),
+  }),
+});
+
+const AttachmentGetSchema = z.object({
+  attachment: z.object({
+    id: IdSchema,
+    path: z.string(),
+    contentType: z.string().nullable().optional(),
+    byteSize: z.number().nullable().optional(),
+  }),
+  download: z.object({ url: z.string().url(), expiresAt: z.string() }),
 });
 
 export type ConductorApiAgent = "claude" | "codex" | "cursor";
@@ -167,6 +240,15 @@ export type ConductorApiWorkspaceStatus = z.infer<typeof WorkspaceStatusSchema>;
 export type ConductorApiIdentity = z.infer<typeof IdentitySchema>;
 export type ConductorApiProject = z.infer<typeof ProjectSchema>;
 export type ConductorApiSqlResult = z.infer<typeof SqlResultSchema>;
+export type ConductorApiPreview = z.infer<typeof PreviewSchema>["preview"];
+export type ConductorApiSection = z.infer<typeof SectionSchema>;
+export type ConductorApiFavoriteModel = z.infer<typeof FavoriteModelSchema>;
+export type ConductorApiAttachment = z.infer<typeof AttachmentCreateSchema>;
+export type ConductorApiAttachmentDownload = z.infer<typeof AttachmentGetSchema>;
+
+/** Native attachments Conductor accepts on one message, and the largest file it accepts. */
+export const CONDUCTOR_ATTACHMENTS_PER_MESSAGE = 10;
+export const CONDUCTOR_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
 
 /**
  * The current Cloud API exposes lifecycle state while older deployments used
@@ -512,7 +594,12 @@ export class ConductorApiClient {
     sessionId: string;
     message: string;
     messageId: string;
+    /** Native session attachment ids, uploaded to this session beforehand. */
+    attachments?: string[];
   }): Promise<z.infer<typeof MessageCreateSchema>> {
+    if ((input.attachments?.length ?? 0) > CONDUCTOR_ATTACHMENTS_PER_MESSAGE) {
+      throw new ConductorApiError(`A Conductor message carries at most ${CONDUCTOR_ATTACHMENTS_PER_MESSAGE} attachments`);
+    }
     const result = await this.request(
       "POST",
       `/v0/sessions/${encodeURIComponent(input.sessionId)}/messages`,
@@ -521,6 +608,7 @@ export class ConductorApiClient {
         body: {
           messageId: input.messageId,
           message: input.message,
+          ...(input.attachments?.length ? { attachments: input.attachments.map((id) => ({ id })) } : {}),
         },
         // A caller-supplied command ID is not documented as an idempotency key.
         // Reconcile the transcript before another submission after a lost reply.
@@ -533,6 +621,8 @@ export class ConductorApiClient {
 
   createSession(input: {
     workspaceId: string;
+    /** A caller-chosen id, so a lost response can be reconciled by asking for exactly this session. */
+    sessionId?: string;
     name?: string;
     agent: ConductorApiAgent;
     model?: string;
@@ -557,6 +647,7 @@ export class ConductorApiClient {
         agent?: ConductorApiAgent;
         model?: string;
         effort?: string;
+        fastMode?: boolean;
         env?: Record<string, string>;
       }
     | {
@@ -567,6 +658,7 @@ export class ConductorApiClient {
         agent?: ConductorApiAgent;
         model?: string;
         effort?: string;
+        fastMode?: boolean;
         env?: Record<string, string>;
       }
   ): Promise<z.infer<typeof WorkspaceCreateSchema>> {
@@ -577,13 +669,13 @@ export class ConductorApiClient {
   }
 
   async cancelSession(
-    sessionId: string
+    sessionId: string, options: { retrySafe?: boolean } = {}
   ): Promise<z.infer<typeof SessionCancelSchema>> {
     const result = await this.request(
       "POST",
       `/v0/sessions/${encodeURIComponent(sessionId)}/cancel`,
       SessionCancelSchema,
-      { body: {}, retrySafe: true }
+      { body: {}, retrySafe: options.retrySafe ?? true }
     );
     assertApiIdentity("session", sessionId, result.sessionId);
     return result;
@@ -653,7 +745,12 @@ export class ConductorApiClient {
   listWorkspaces(
     options: {
       mine?: boolean;
+      /** Conductor user id of the creator. A filter, never a trust boundary: callers still check creatorId. */
+      creator?: string;
       name?: string;
+      /** Only workspaces whose last activity is on or after this ISO 8601 time. */
+      since?: string;
+      state?: string[];
       includeArchived?: boolean;
       signal?: AbortSignal;
     } = {}
@@ -664,7 +761,10 @@ export class ConductorApiClient {
           limit: PAGE_SIZE,
           offset,
           mine: options.mine === true ? "true" : undefined,
+          creator: options.creator?.trim() || undefined,
           name: options.name?.trim() || undefined,
+          since: options.since?.trim() || undefined,
+          state: options.state?.length ? options.state.join(",") : undefined,
           includeArchived:
             options.includeArchived === true ? "true" : undefined,
         }),
@@ -672,6 +772,212 @@ export class ConductorApiClient {
       "workspace",
       { signal: options.signal }
     );
+  }
+
+  /** Idempotent for a sleeping workspace. A message sent to a sleeping workspace wakes it. */
+  async sleepWorkspace(
+    workspaceId: string
+  ): Promise<z.infer<typeof WorkspaceSleepSchema>> {
+    const result = await this.request(
+      "POST",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/sleep`,
+      WorkspaceSleepSchema,
+      { body: {}, retrySafe: true }
+    );
+    assertApiIdentity("workspace", workspaceId, result.workspaceId);
+    return result;
+  }
+
+  /** Restores an archived workspace and starts it. Idempotent for a ready workspace. */
+  async unarchiveWorkspace(
+    workspaceId: string
+  ): Promise<z.infer<typeof WorkspaceUnarchiveSchema>> {
+    const result = await this.request(
+      "POST",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/unarchive`,
+      WorkspaceUnarchiveSchema,
+      { body: {}, retrySafe: true }
+    );
+    assertApiIdentity("workspace", workspaceId, result.workspaceId);
+    return result;
+  }
+
+  async unarchiveSession(
+    sessionId: string
+  ): Promise<z.infer<typeof SessionUnarchiveSchema>> {
+    const result = await this.request(
+      "POST",
+      `/v0/sessions/${encodeURIComponent(sessionId)}/unarchive`,
+      SessionUnarchiveSchema,
+      { body: {}, retrySafe: true }
+    );
+    assertApiIdentity("session", sessionId, result.sessionId);
+    return result;
+  }
+
+  async getWorkspacePreview(workspaceId: string): Promise<ConductorApiPreview> {
+    return (await this.request(
+      "GET",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/preview`,
+      PreviewSchema
+    )).preview;
+  }
+
+  /** One preview URL per workspace; sharing another port keeps the URL and points it there. */
+  async setWorkspacePreview(workspaceId: string, port: number): Promise<ConductorApiPreview> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ConductorApiError("A preview port must be an integer from 1 to 65535");
+    }
+    return (await this.request(
+      "PUT",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/preview`,
+      PreviewSchema,
+      { body: { port }, retrySafe: true }
+    )).preview;
+  }
+
+  async deleteWorkspacePreview(workspaceId: string): Promise<ConductorApiPreview> {
+    return (await this.request(
+      "DELETE",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/preview`,
+      PreviewSchema,
+      { retrySafe: true }
+    )).preview;
+  }
+
+  listSections(): Promise<ConductorApiSection[]> {
+    return this.walkPages(
+      (offset) => withQuery("/v0/sections", { limit: PAGE_SIZE, offset }),
+      SectionPageSchema,
+      "section"
+    );
+  }
+
+  /** Not idempotent: a lost response is reconciled by listing sections, never by creating again. */
+  async createSection(input: { name: string; emoji?: string; position?: "top" | "bottom" }): Promise<ConductorApiSection> {
+    return (await this.request("POST", "/v0/sections", SectionEnvelopeSchema, {
+      body: compactObject(input),
+      retrySafe: false,
+    })).section;
+  }
+
+  async deleteSection(sectionId: string): Promise<ConductorApiSection> {
+    const section = (await this.request(
+      "DELETE",
+      `/v0/sections/${encodeURIComponent(sectionId)}`,
+      SectionEnvelopeSchema,
+      { retrySafe: true }
+    )).section;
+    assertApiIdentity("section", sectionId, section.id);
+    return section;
+  }
+
+  /** Moves a workspace into one of the caller's sections, or clears its section with null. */
+  async setWorkspaceSection(workspaceId: string, sectionId: string | null): Promise<void> {
+    await this.request(
+      "PUT",
+      `/v0/workspaces/${encodeURIComponent(workspaceId)}/section`,
+      SectionAssignmentSchema,
+      { body: { sectionId }, retrySafe: true }
+    );
+  }
+
+  /** The caller's saved model favorites, in picker order. Entries may name models the API does not accept. */
+  async listFavoriteModels(): Promise<ConductorApiFavoriteModel[]> {
+    return (await this.request("GET", "/v0/favorite-models", FavoriteModelsSchema)).favoriteModels;
+  }
+
+  /**
+   * Allocates a native attachment in a session and returns its presigned upload. The caller chooses the
+   * attachment id, so a retry after a lost response asks for the same attachment rather than a second one.
+   */
+  async createAttachment(input: {
+    sessionId: string;
+    attachmentId?: string;
+    filename: string;
+    contentType: string;
+    byteSize: number;
+  }): Promise<ConductorApiAttachment> {
+    if (!Number.isSafeInteger(input.byteSize) || input.byteSize < 0 || input.byteSize > CONDUCTOR_ATTACHMENT_MAX_BYTES) {
+      throw new ConductorApiError("A Conductor attachment must be at most 100 MB");
+    }
+    const result = await this.request(
+      "POST",
+      `/v0/sessions/${encodeURIComponent(input.sessionId)}/attachments`,
+      AttachmentCreateSchema,
+      {
+        body: compactObject({
+          attachmentId: input.attachmentId,
+          filename: input.filename,
+          contentType: input.contentType,
+          byteSize: input.byteSize,
+        }),
+        // Safe only with a caller-chosen id: the same id names the same attachment on every attempt.
+        retrySafe: !!input.attachmentId,
+      }
+    );
+    if (input.attachmentId) assertApiIdentity("attachment", input.attachmentId, result.attachment.id);
+    return result;
+  }
+
+  /** PUTs the bytes to a presigned upload. The API key never travels to the storage host. */
+  async uploadAttachment(
+    upload: ConductorApiAttachment["upload"],
+    bytes: Uint8Array
+  ): Promise<void> {
+    const url = new URL(upload.url);
+    if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+      throw new ConductorApiError("Conductor returned a non-HTTPS upload URL");
+    }
+    let response: Response;
+    try {
+      response = await this.fetcher(url, {
+        method: "PUT",
+        redirect: "error",
+        headers: { ...upload.headers },
+        // A copy in a plain ArrayBuffer, which every fetch implementation accepts as a body.
+        body: new Uint8Array(bytes),
+        signal: AbortSignal.timeout(Math.max(this.config.timeoutMs, 120_000)),
+      });
+    } catch (error) {
+      throw new ConductorApiError(`Attachment upload failed: ${(error as Error).message}`, null, true);
+    }
+    if (!response.ok) {
+      throw new ConductorApiError(`Attachment upload failed: HTTP ${response.status}`, response.status, isRetryableStatus(response.status));
+    }
+  }
+
+  async getAttachment(sessionId: string, attachmentId: string): Promise<ConductorApiAttachmentDownload> {
+    const result = await this.request(
+      "GET",
+      `/v0/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      AttachmentGetSchema
+    );
+    assertApiIdentity("attachment", attachmentId, result.attachment.id);
+    return result;
+  }
+
+  /** Reads a presigned download, refusing anything larger than `maxBytes`. */
+  async downloadAttachment(url: string, maxBytes: number): Promise<Buffer> {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)) {
+      throw new ConductorApiError("Conductor returned a non-HTTPS download URL");
+    }
+    const response = await this.fetcher(parsed, { redirect: "error", signal: AbortSignal.timeout(120_000) });
+    if (!response.ok) {
+      throw new ConductorApiError(`Attachment download failed: HTTP ${response.status}`, response.status, isRetryableStatus(response.status));
+    }
+    const declared = Number(response.headers.get("content-length") ?? "0");
+    if (declared > maxBytes) throw new ConductorApiError("Attachment is too large to forward", 413);
+    if (!response.body) return Buffer.alloc(0);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (size > maxBytes) throw new ConductorApiError("Attachment is too large to forward", 413);
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
   }
 
   async renameWorkspace(
@@ -723,9 +1029,9 @@ export class ConductorApiClient {
   }
 
   private async request<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     apiPath: string,
-    schema: z.ZodType<T>,
+    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
     options: {
       body?: unknown;
       retrySafe?: boolean;

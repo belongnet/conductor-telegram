@@ -1,10 +1,10 @@
-import type {ConductorApiProject, ConductorApiWorkspace, ConductorApiSession, ConductorApiSessionStatus, ConductorApiMessage} from "../integrations/conductor-api.js";
+import {ConductorApiError, type ConductorApiProject, type ConductorApiWorkspace, type ConductorApiSession, type ConductorApiSessionStatus, type ConductorApiMessage} from "../integrations/conductor-api.js";
 import {repositoryRemoteIdentity} from "../lanes/repository-identity.js";
 import {createWorkspace, getWorkspace, updateWorkspaceConductorBinding, upsertThreadCursor} from "../store/queries.js";
 import {CloudEngine, transcriptText} from "./engine.js";
-import {nativeSessionProvider} from "./messages.js";
+import {nativeSessionProvider, nativeTurnId} from "./messages.js";
 import {clip, creationKey, threadName, workspaceName} from "./names.js";
-import {enqueueTelegram} from "./telegram.js";
+import {enqueueTelegram, nextRowId} from "./telegram.js";
 
 /** Discovery only attaches existing work; it never sends, wakes, cancels, or creates native work. */
 export class CloudWorkspaceSync {
@@ -42,8 +42,15 @@ export class CloudWorkspaceSync {
       const local = getWorkspace(id);
       if (local?.telegramChatId !== this.chatId || local.archivedAt || !store.get(`cloud-synced:${id}`) || seen.has(binding.workspaceId)) continue;
       jobs.push({id: binding.workspaceId, run: async () => {
-        const lifecycle = await api.getWorkspaceStatus(binding.workspaceId);
-        if (["archived", "deleted"].includes(lifecycle.status)) this.close(id);
+        try {
+          const lifecycle = await api.getWorkspaceStatus(binding.workspaceId);
+          if (["archived", "deleted"].includes(lifecycle.status)) this.close(id);
+        } catch (error) {
+          // Conductor returns 404, not a deleted status, once a workspace is gone. Counting that as a
+          // sync failure retries it every minute and leaves readiness false for work that cannot return.
+          if (error instanceof ConductorApiError && error.status === 404) this.close(id);
+          else throw error;
+        }
       }});
     }
     let index = 0;
@@ -102,50 +109,17 @@ export class CloudWorkspaceSync {
     if (own && getWorkspace(own)) return;
     // Conductor is still creating it. It is followed once it exists, and one that never does leaves no topic behind.
     if (remote.state === "initializing") return;
-    const sessions = (await api.listWorkspaceSessions(remote.id)).filter(s => !s.archivedAt);
-    if (!sessions.length) return; // Provisioning may not have created the first session yet.
-    const snapshots: Array<{session: ConductorApiSession; status: ConductorApiSessionStatus; tail: ConductorApiMessage[]}> = [];
-    for (const session of sessions) {
-      const status = await api.getSessionStatus(session.id);
-      if (status.workspaceId !== remote.id) throw new Error("Native session belongs to another workspace");
-      const tail = await api.getSessionMessageTail(session.id, 20);
-      snapshots.push({session, status, tail});
-    }
-    snapshots.sort((a, b) => Number(b.status.status === "working") - Number(a.status.status === "working") ||
-      (Date.parse(b.status.updatedAt) || 0) - (Date.parse(a.status.updatedAt) || 0) || a.session.id.localeCompare(b.session.id));
-    const selected = snapshots[0];
-    const provider = nativeSessionProvider(selected.session);
-    // Network reads can overlap a gateway launch. Recheck the canonical identity before inserting.
-    if (store.bindings().some(({binding}) => binding.workspaceId === remote.id)) return;
-    store.db.transaction(() => {
-      const ws = createWorkspace({name, prompt: "Existing Conductor cloud workspace", repoPath: `conductor-project:${project.id}`, telegramChatId: this.chatId});
-      store.bind(ws.id, {workspaceId: remote.id, projectId: project.id, repoUrl: project.gitRemote,
-        repoSlug: identity!.replace(/^github.com\//, ""), branch: null, prUrl: null, sessionId: selected.session.id, ...provider, stopped: false, synced: true});
-      updateWorkspaceConductorBinding(ws.id, {workspaceId: remote.id, sessionId: selected.session.id, backendKind: "cloud-api"});
-      store.db.prepare("UPDATE workspaces SET conductor_workspace_name=?,status=? WHERE id=?")
-        .run(name, snapshots.some(s => s.status.status === "working") ? "running" : "done", ws.id);
-      store.set(`cloud-synced:${ws.id}`, true);
-      for (const {session, tail} of snapshots) {
-        const last = tail.at(-1);
-        upsertThreadCursor({workspaceId: ws.id, sessionId: session.id, backendKind: "cloud-api",
-          lastForwardedRowid: last?.sessionIndex ?? -1, lastMessageId: last?.id ?? null, title: session.name});
-      }
-      this.topic(ws.id, name);
-      const input = store.get("cloud-sync-input") === "commands"
-        ? `During migration use /send@${store.get<string>("telegram-bot-username")} <text> and /threads@${store.get<string>("telegram-bot-username")} to select a thread. Ordinary text and voice replies activate after the old gateway is disabled.`
-        : "Use /threads to choose a thread for Telegram. In a workspace with multiple threads, your first message waits for a thread choice. Replying to a forwarded message targets that message’s exact thread. Telegram’s selection is separate from the tab open in Conductor.";
-      this.engine.notify(`sync-intro:${remote.id}`, ws.id,
-        `Connected to ${name}\n${remote.deepLink}\n\nLatest context: ${threadName(selected.session.name, selected.session.id)} (${provider.model})\n${input}\nExisting work continues unchanged.`, selected.session.id, {silent: true});
-      const latest = [...selected.tail].reverse().find(m => transcriptText(m));
-      if (latest) this.engine.notify(`sync-snapshot:${remote.id}`, ws.id, `Latest Conductor reply\n\n${transcriptText(latest)}`, selected.session.id, {silent: true});
-    })();
+    const input = store.get("cloud-sync-input") === "commands"
+      ? `During migration use /send@${store.get<string>("telegram-bot-username")} <text> and /threads@${store.get<string>("telegram-bot-username")} to select a thread. Ordinary text and voice replies activate after the old gateway is disabled.`
+      : "Messages here follow the latest linked conversation. Use /threads to set a default, or reply to a specific message to reach its thread.";
+    await adoptWorkspace(this.engine, remote, project, this.chatId, {guidance: input, synced: true, topic: (id, name) => this.topic(id, name)});
   }
 
   private topic(id: string, name: string): void {
     const ws = getWorkspace(id);
     if (!ws || ws.telegramThreadId) return;
     this.engine.store.set(`topic-required:${id}`, true);
-    enqueueTelegram(this.engine.store, `create-topic:${id}`, {method: "createForumTopic", workspaceId: id,
+    enqueueTelegram(this.engine.store, nextRowId(this.engine.store, `create-topic:${id}`), {method: "createForumTopic", workspaceId: id,
       payload: {chat_id: this.chatId, name: clip(name, 128)}}, 20);
   }
 
@@ -158,4 +132,66 @@ export class CloudWorkspaceSync {
     if (!ws || ws.archivedAt || this.engine.store.get(`stop:${id}`) || this.engine.launching(id)) return;
     this.engine.retire(id, "archived");
   }
+}
+
+/**
+ * Follows a Conductor workspace this gateway did not start: a record, a binding at each thread's newest message, a topic
+ * where the chat has them, and one introduction. Nothing already in Conductor is forwarded again, and nothing is sent to
+ * the workspace. Returns the new record's id, or nothing when there is no thread to follow yet or it is followed already.
+ */
+export async function adoptWorkspace(engine: CloudEngine, remote: ConductorApiWorkspace, project: ConductorApiProject, chatId: string,
+  options: {guidance: string; synced: boolean; topic: (id: string, name: string) => void}): Promise<string | undefined> {
+  const {store, api} = engine;
+  const identity = repositoryRemoteIdentity(remote.repoUrl ?? project.gitRemote);
+  if (!identity) throw new Error("Workspace requires a verified repository identity");
+  const name = workspaceName(remote.name);
+  const sessions = (await api.listWorkspaceSessions(remote.id)).filter(s => !s.archivedAt);
+  if (!sessions.length) return undefined; // Provisioning may not have created the first session yet.
+  const snapshots: Array<{session: ConductorApiSession; status: ConductorApiSessionStatus; tail: ConductorApiMessage[]}> = [];
+  for (const session of sessions) {
+    const status = await api.getSessionStatus(session.id);
+    if (status.workspaceId !== remote.id) throw new Error("Native session belongs to another workspace");
+    const tail = await api.getSessionMessageTail(session.id, 20);
+    snapshots.push({session, status, tail});
+  }
+  snapshots.sort((a, b) => Number(b.status.status === "working") - Number(a.status.status === "working") ||
+    (Date.parse(b.status.updatedAt) || 0) - (Date.parse(a.status.updatedAt) || 0) || a.session.id.localeCompare(b.session.id));
+  // Conductor can omit both model fields on an idle thread that still has a transcript.
+  // Keep its replies attached to that thread. Only the workspace binding needs a known provider.
+  const context = snapshots[0];
+  const selected = snapshots.find(({session, status}) =>
+    status.status !== "idle" || session.model || session.resolvedModel) ?? context;
+  const provider = nativeSessionProvider(selected.session);
+  // Network reads can overlap a gateway launch. Recheck the canonical identity before inserting.
+  if (store.bindings().some(({binding}) => binding.workspaceId === remote.id)) return undefined;
+  return store.db.transaction(() => {
+    const ws = createWorkspace({name, prompt: "Existing Conductor cloud workspace", repoPath: `conductor-project:${project.id}`, telegramChatId: chatId});
+    store.bind(ws.id, {workspaceId: remote.id, projectId: project.id, repoUrl: project.gitRemote,
+      repoSlug: identity.replace(/^github.com\//, ""), branch: null, prUrl: null, sessionId: selected.session.id, ...provider, stopped: false, synced: true});
+    updateWorkspaceConductorBinding(ws.id, {workspaceId: remote.id, sessionId: selected.session.id, backendKind: "cloud-api"});
+    store.db.prepare("UPDATE workspaces SET conductor_workspace_name=?,status=? WHERE id=?")
+      .run(name, snapshots.some(s => s.status.status === "working") ? "running" : "done", ws.id);
+    if (options.synced) store.set(`cloud-synced:${ws.id}`, true);
+    for (const {session, status, tail} of snapshots) {
+      const last = tail.at(-1);
+      upsertThreadCursor({workspaceId: ws.id, sessionId: session.id, backendKind: "cloud-api",
+        lastForwardedRowid: last?.sessionIndex ?? -1, lastMessageId: last?.id ?? null, title: session.name});
+      // A turn already running in Conductor has to be remembered, or the poll that sees it finish never records Done today.
+      if (status.status !== "working") continue;
+      let running;
+      try { running = nativeSessionProvider(session); } catch { continue; }
+      const sentAt = Date.parse(status.updatedAt);
+      const turnId = tail.map(nativeTurnId).filter(Boolean).at(-1);
+      store.set(`session:${session.id}`, { trackedId: ws.id, ...running, role: "task", seenWorking: true,
+        observationId: turnId ?? `linked:${last?.id ?? status.updatedAt}`, turnId,
+        sentAt: Number.isFinite(sentAt) ? sentAt : Date.now() });
+    }
+    options.topic(ws.id, name);
+    const model = context.session.model ?? context.session.resolvedModel ?? "unknown model";
+    engine.notify(`sync-intro:${remote.id}`, ws.id,
+      `Connected to ${name}\n${remote.deepLink}\n\nLatest context: ${threadName(context.session.name, context.session.id)} (${model})\n${options.guidance}\nExisting work continues unchanged.`, context.session.id, {silent: true});
+    const latest = [...context.tail].reverse().find(m => transcriptText(m));
+    if (latest) engine.notify(`sync-snapshot:${remote.id}`, ws.id, `Latest Conductor reply\n\n${transcriptText(latest)}`, context.session.id, {silent: true});
+    return ws.id;
+  })();
 }

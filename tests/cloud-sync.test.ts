@@ -35,6 +35,9 @@ function makeFixture() {
     getMessage: async (id: string) => {const m = messages.find(m => m.id === id); if (!m) throw new ConductorApiError("Not found", 404); return m;},
     listSessionMessages: async ({sessionId, after}: any) => {const rows = messages.filter(m => m.sessionId === sessionId); return after ? rows.slice(rows.findIndex(m => m.id === after) + 1) : rows;},
     sendMessage: async (input: any) => {sends.push(input); return {messageId: input.messageId, state: "sent"};},
+    createAttachment: async (input: any) => ({attachment: {id: input.attachmentId, path: `.context/attachments/${input.filename}`},
+      upload: {url: `https://uploads.test/${input.attachmentId}`, headers: {}, expiresAt: ""}}),
+    uploadAttachment: async () => {},
     createWorkspace: async () => {throw new Error("Discovery must not create native work");},
     cancelSession: async () => {throw new Error("Discovery must not stop native work");},
   };
@@ -58,6 +61,46 @@ test("discovery attaches one topic per native workspace without sending or repla
   assert.equal(f.sends.length, 0);
   assert.equal(JSON.parse(f.store.row("sync-intro:native-1:0")!.payload).payload.disable_notification, true);
   assert.equal(JSON.parse(f.store.row("sync-snapshot:native-1:0")!.payload).payload.disable_notification, true);
+}));
+
+test("an idle thread without a model keeps its own context while a known sibling anchors discovery", () => fixture(async f => {
+  delete f.sessions[1].model;
+  await f.sync.sync();
+  assert.equal(f.store.get<{failures: number}>("cloud-sync-status")?.failures, 0);
+  const [{id, binding}] = f.store.bindings();
+  assert.equal(binding.sessionId, "old");
+  assert.equal(binding.model, "fable-5-1");
+  assert.equal(f.store.get(`selected-thread:${id}`), undefined);
+  assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
+  assert.equal(getThreadCursor(id, "old")?.lastForwardedRowid, -1);
+  const intro = JSON.parse(f.store.row("sync-intro:native-1:0")!.payload);
+  assert.match(intro.payload.text, /Current \(unknown model\)/);
+  assert.equal(intro.sessionId, "recent");
+  const snapshot = JSON.parse(f.store.row("sync-snapshot:native-1:0")!.payload);
+  assert.equal(snapshot.sessionId, "recent");
+  assert.match(snapshot.payload.text, /Existing response/);
+  await new CloudWorkspaceSync(f.engine, "-42").sync();
+  assert.equal(f.store.bindings().length, 1);
+  f.engine.queue("plain", {type: "send", trackedId: id, prompt: "continue"});
+  await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  assert.ok(f.store.row("plain:choose-thread:0"));
+  f.engine.queue("reply", {type: "send", trackedId: id, sessionId: "recent", prompt: "continue here"});
+  await assert.rejects(f.engine.action(f.store.row("reply")!), /model is unavailable/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("discovery refuses an unknown working model or a workspace with no known model", () => fixture(async f => {
+  delete f.sessions[1].model;
+  const status = f.api.getSessionStatus;
+  f.api.getSessionStatus = async id => ({...await status(id), status: id === "recent" ? "working" : "idle"});
+  await f.sync.sync();
+  assert.equal(f.store.bindings().length, 0);
+  f.api.getSessionStatus = status;
+  delete f.sessions[0].model;
+  await f.sync.sync();
+  assert.equal(f.store.bindings().length, 0);
+  assert.equal(f.store.get<{failures: number}>("cloud-sync-status")?.failures, 1);
+  assert.equal(f.sends.length, 0);
 }));
 
 test("discovery does not attach a workspace returned outside the authenticated owner", () => fixture(async f => {
@@ -90,9 +133,70 @@ test("new messages in an initially empty native session forward and replies reta
   assert.equal(f.store.get<any>("session:old")?.agent, "claude", "replies use the target session's model, not the default thread's model");
 }));
 
-test("plain replies never use a discovered default when multiple native threads exist", () => fixture(async f => {
+test("a synced topic follows its binding until a linked conversation arrives", () => fixture(async f => {
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
-  // Discovery chose Codex. The user is looking at the Fable thread in Conductor.
+  const post = async (n: number, message: object) => {
+    f.store.ingest([{update_id: n, message: {message_id: n, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, ...message}}]);
+    await processQueue(f.store, ["update"], row => f.commands().handle(row));
+    await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  };
+  await post(9, {text: "go"});
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent"]);
+  for (const [n, topic, session] of [[10, 7, "old"], [11, 8, "recent"], [15, 7, "recent"]] as const) {
+    enqueueText(f.store, `reply-${n}`, "-42", "response", {threadId: topic, workspaceId: id, sessionId: session});
+    f.store.finish(`reply-${n}:0`, {message_id: n, message_thread_id: topic});
+    linkTelegramMessage("-42", String(n), id, session);
+  }
+  await post(12, {voice: {file_id: "voice-note"}});
+  const reserved = JSON.parse(f.store.row("update:12:media")!.payload).action;
+  assert.equal(reserved.sessionId, "old");
+  assert.equal(reserved.mediaPending, true);
+  f.store.set(`selected-thread:${id}`, "recent");
+  f.store.set("media-transcript:update:12:media:0", "Send your voice note now");
+  await processQueue(f.store, ["media"], row => f.commands().media(row));
+  await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent", "old"]);
+  assert.match(f.sends[1].message, /^Send your voice note now/);
+  assert.equal(f.store.row("update:12:action:choose-thread:0"), undefined);
+}));
+
+test("a delivered discovery snapshot keeps its thread even when a sibling anchors the binding", () => fixture(async f => {
+  delete f.sessions[1].model;
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.finish("sync-snapshot:native-1:0", {message_id: 8, message_thread_id: 7});
+  linkTelegramMessage("-42", "8", id, "recent");
+  f.store.ingest([{update_id: 9, message: {message_id: 9, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "continue"}}]);
+  await processQueue(f.store, ["update"], row => f.commands().handle(row));
+  assert.equal(JSON.parse(f.store.row("update:9:action")!.payload).sessionId, "recent");
+  await assert.rejects(f.engine.action(f.store.row("update:9:action")!), /model is unavailable/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("an archived topic destination cannot silently redirect a message to a sibling", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.sessions[1].archivedAt = "2026-01-03T00:00:00Z";
+  f.store.ingest([{update_id: 9, message: {message_id: 9, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "go"}}]);
+  await processQueue(f.store, ["update"], row => f.commands().handle(row));
+  await assert.rejects(f.engine.action(f.store.row("update:9:action")!), /thread was archived/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("topic commands honor an explicit selection and direct replies override it", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.set(`selected-thread:${id}`, "recent");
+  linkTelegramMessage("-42", "8", id, "old");
+  for (const n of [9, 10]) {
+    f.store.ingest([{update_id: n, message: {message_id: n, chat: {id: -42}, from: {id: 9}, message_thread_id: 7,
+      text: "/send go", ...(n === 10 ? {reply_to_message: {message_id: 8}} : {})}}]);
+    await processQueue(f.store, ["update"], row => f.commands().handle(row));
+    await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  }
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent", "old"]);
+}));
+
+test("a conflicting saved selection still asks before sending to another thread", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.set(`selected-thread:${id}`, "old");
   f.store.ingest([{update_id: 10, message: {message_id: 10, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "go"}}]);
   await processQueue(f.store, ["update"], row => f.commands().handle(row));
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
@@ -247,7 +351,7 @@ test("stop arriving during thread validation prevents selection and dispatch", (
 
 test("thread choices preserve prepared attachments and cannot send after stop", () => fixture(async f => {
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
-  Object.assign(f.engine.bridge, {file: () => ({name: "screenshot.png"}), link: () => "https://bridge.test/file"});
+  Object.assign(f.engine.bridge, {file: () => ({name: "screenshot.png"}), read: () => Buffer.from("png"), link: () => "https://bridge.test/file"});
   f.engine.queue("attached", {type: "send", trackedId: id, prompt: "Read this\n  exact spacing", fileIds: ["image-1"]});
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
   const keyboard = JSON.parse(f.store.row("attached:choose-thread:0")!.payload).payload.reply_markup.inline_keyboard.flat();
@@ -255,7 +359,8 @@ test("thread choices preserve prepared attachments and cannot send after stop", 
   assert.deepEqual(JSON.parse(f.store.row("attached:selected")!.payload).fileIds, ["image-1"]);
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
   assert.match(f.sends[0].message, /^Read this\n  exact spacing\n/);
-  assert.match(f.sends[0].message, /screenshot.png \(attachment ID image-1\): https:\/\/bridge.test\/file/);
+  assert.match(f.sends[0].message, /Attached files: \.context\/attachments\/screenshot\.png/);
+  assert.equal(f.sends[0].attachments.length, 1, "the prepared file travels into the chosen thread");
 
   f.store.clear(`selected-thread:${id}`);
   f.engine.queue("stopped-choice", {type: "send", trackedId: id, prompt: "must not run"});
@@ -271,7 +376,7 @@ test("media preparation retains the thread selected when the attachment arrived"
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
   f.store.bind(id, {...f.store.binding(id)!, sessionId: "old"});
   f.store.set(`selected-thread:${id}`, "old");
-  Object.assign(f.engine.bridge, {save: () => "image-1", file: () => ({name: "photo.png"}), link: () => "https://bridge.test/file"});
+  Object.assign(f.engine.bridge, {save: () => "image-1", file: () => ({name: "photo.png"}), read: () => Buffer.from("image bytes"), link: () => "https://bridge.test/file"});
   const previousFetch = globalThis.fetch, previousToken = process.env.BOT_TOKEN;
   globalThis.fetch = async () => new Response("image bytes");
   process.env.BOT_TOKEN = "test-placeholder";
@@ -363,6 +468,35 @@ test("native rename cycles retain unique operations and archived work closes its
   assert.equal(getWorkspace(id)?.status, "archived", "archived in Conductor is not a failure");
   assert.equal(JSON.parse(f.store.row(`retire-topic:${id}`)!.payload).method, "closeForumTopic");
   assert.equal(f.store.bindings().length, 1); assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
+}));
+
+test("a workspace Conductor no longer has is retired instead of failing discovery on every scan", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.workspaces.length = 0;
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("Conductor API request failed: Workspace not found", 404); };
+  await f.sync.sync();
+  assert.ok(getWorkspace(id)?.archivedAt);
+  assert.equal(getWorkspace(id)?.status, "archived");
+  assert.equal(f.store.get<any>("cloud-sync-status")?.failures, 0);
+  assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
+  await f.sync.sync();
+  assert.equal(f.store.get<any>("cloud-sync-status")?.failures, 0, "a retired workspace is not asked about again");
+}));
+
+test("polling a missing Conductor workspace retires it", () => fixture(async f => {
+  await f.sync.sync(); const [{id, binding}] = f.store.bindings();
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("Conductor API request failed: Workspace not found", 404); };
+  await f.engine.pollWorkspace(id, binding);
+  assert.ok(getWorkspace(id)?.archivedAt);
+  assert.equal(getWorkspace(id)?.status, "archived");
+  assert.equal(f.store.get<number>(`poll-after:${id}`), Number.MAX_SAFE_INTEGER);
+}));
+
+test("a temporary Conductor status error leaves the workspace in place", () => fixture(async f => {
+  await f.sync.sync(); const [{id, binding}] = f.store.bindings();
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("timed out", 503, true); };
+  await assert.rejects(() => f.engine.pollWorkspace(id, binding), (error: ConductorApiError) => error.status === 503);
+  assert.equal(getWorkspace(id)?.archivedAt ?? null, null);
 }));
 
 /** Conductor no longer lists the workspace, and says it is archived. */

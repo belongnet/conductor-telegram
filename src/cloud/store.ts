@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { workspaceName } from "./names.js";
 import { withholdApprovalText } from "../bot/lane-approvals.js";
+import { ensureActivitySchema } from "./activity.js";
 
 export interface QueueRow {
   id: string;
@@ -29,6 +30,7 @@ export interface CloudBinding {
   agent: "claude" | "codex" | "cursor";
   model: string;
   effort: string;
+  fastMode?: boolean;
   stopped: boolean;
   synced?: boolean;
 }
@@ -66,6 +68,7 @@ export class GatewayStore {
         token_hash TEXT PRIMARY KEY, file_id TEXT NOT NULL, expires_at INTEGER NOT NULL
       );
     `);
+    ensureActivitySchema(db);
     const columns = db.prepare("PRAGMA table_info(gateway_queue)").all() as Array<{name: string}>;
     if (!columns.some(c => c.name === "completed_at")) db.exec("ALTER TABLE gateway_queue ADD COLUMN completed_at INTEGER");
     db.exec("CREATE INDEX IF NOT EXISTS gateway_queue_completed ON gateway_queue(kind,completed_at)");
@@ -115,13 +118,21 @@ export class GatewayStore {
       const botId = this.get<number>("telegram-bot-id");
       for (const update of [...updates].sort((a, b) => a.update_id - b.update_id)) {
         if (update.update_id < offset) continue;
-        const msg = (update.message ?? (update.callback_query as any)?.message) as any;
+        offset = Math.max(offset, update.update_id + 1);
+        // A widget waits at most 15 seconds for its answer, and a Mission Control button is answered in place. Neither
+        // queues behind a slow command in its chat: each is its own conversation, ahead of ordinary work.
+        const query = (update.widget_query ?? update.shared_widget_query) as any;
+        if (query) { this.enqueue("widget", `widget:${update.update_id}`, update, `update:${update.update_id}`, 0); continue; }
+        const callback = update.callback_query as any;
+        if (typeof callback?.data === "string" && callback.data.startsWith("ix:")) {
+          this.enqueue("interaction", `ix:${update.update_id}`, update, `update:${update.update_id}`, 0); continue;
+        }
+        const msg = (update.message ?? callback?.message) as any;
         const conversation = `${msg?.chat?.id ?? "unknown"}:${msg?.message_thread_id ?? 0}`;
         // A read-only liveness check must not wait for a slow command in its topic.
         const kind = /^\/ping(?:@\w+)?\s*$/i.test(msg?.text ?? "") ? "health-update" : "update";
         // A message that may carry a lane approval code is stored without its text.
         this.enqueue(kind, conversation, withholdApprovalText(update, botId), `update:${update.update_id}`);
-        offset = Math.max(offset, update.update_id + 1);
       }
       this.set("telegram-offset", offset);
     })();

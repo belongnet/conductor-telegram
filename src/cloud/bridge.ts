@@ -74,6 +74,13 @@ export class FileBridge {
     return row;
   }
 
+  /** A stored file's bytes, for uploading it into the Conductor session of the workspace it belongs to. */
+  read(id: string, workspaceId: string): Buffer {
+    const file = this.file(id, workspaceId);
+    if (!file) throw new Error("Attachment not found");
+    return readFileSync(file.path);
+  }
+
   link(id: string, workspaceId: string): string {
     this.store.assertWriter?.();
     if (!this.file(id, workspaceId)) throw new Error("Attachment not found");
