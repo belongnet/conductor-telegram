@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { GatewayStore, QueueRow } from "./store.js";
 import type { CloudEngine, Provider } from "./engine.js";
-import { Interactions, type InteractionRefusal } from "./interactions.js";
+import { Interactions, type InteractionGroup, type InteractionRefusal } from "./interactions.js";
 import { buildSnapshot, decisionOptions, resolveWorkspaceRef, sqliteTime, workItem, type AttentionItem, type Snapshot, type WorkItem } from "./mission-snapshot.js";
 import { MISSION_WIDGET_HTML, encodeWidgetState, type WidgetItem, type WidgetState } from "./mission-widget.js";
 import { Doc, age, clipText, statusWord } from "./mission-render.js";
@@ -67,6 +67,7 @@ export interface MissionContext {
   /** The card whose button was pressed. Navigation redraws that card in place. */
   cardId?: string;
   callbackId?: string;
+  group?: InteractionGroup;
   via: "command" | "button" | "widget" | "intent";
   /** The workspace the request is about: the topic it was sent in, or the message it replies to. */
   target?: Workspace;
@@ -85,6 +86,7 @@ export interface MissionAccess {
 
 /** A guided launch waiting for its task: the next message in its chat and topic is the task. */
 export interface Wizard {
+  group?: InteractionGroup;
   kind: "workspace" | "thread";
   projectId?: string;
   trackedId?: string;
@@ -184,8 +186,9 @@ export class MissionControl {
     const { interaction } = opened;
     if (interaction.mutation && !this.interactions.consume(opened.id, row.id)) { await this.answer(callback.id, REFUSED.consumed); return; }
     await this.answer(callback.id);
+    if (interaction.group && !this.interactions.current(interaction.group, row.id)) return;
     const ctx: MissionContext = { chatId: chatId!, threadId: message?.message_thread_id, userId, rowId: row.id, cardId: interaction.cardId,
-      callbackId: callback.id, via: "button", target: interaction.workspaceId ? getWorkspace(interaction.workspaceId) : undefined,
+      callbackId: callback.id, group: interaction.group, via: "button", target: interaction.workspaceId ? getWorkspace(interaction.workspaceId) : undefined,
       sessionId: interaction.sessionId };
     try { await this.run(interaction.action, ctx); }
     catch (error) {
@@ -346,10 +349,11 @@ export class MissionControl {
     if (taken) return taken;
     const key = wizardKey(chatId, threadId);
     const wizard = this.store.get<Wizard>(key);
-    if (!wizard) return undefined;
+    if (!wizard || (wizard.group && !this.interactions.current(wizard.group))) return undefined;
     if (this.now() - wizard.at > WIZARD_TTL_MS) { this.store.clear(key); return undefined; }
     this.store.db.transaction(() => {
       this.store.clear(key);
+      if (wizard.group) this.interactions.close(wizard.group);
       this.store.set(`wizard-taken:${rowId}`, { ...wizard, at: this.now() });
       enqueueCardEdit(this.store, `${rowId}:wizard-taken`, wizard.cardId, chatId,
         new Doc().title("New task", "received").p("Your task is on its way. Its card follows below.").card(), { priority: 0 });
@@ -364,7 +368,7 @@ export class MissionControl {
   /** Whether a guided launch is waiting for its task here. */
   wizardPending(chatId: string, threadId?: number): boolean {
     const wizard = this.store.get<Wizard>(wizardKey(chatId, threadId));
-    return !!wizard && this.now() - wizard.at <= WIZARD_TTL_MS;
+    return !!wizard && (!wizard.group || this.interactions.current(wizard.group)) && this.now() - wizard.at <= WIZARD_TTL_MS;
   }
 
   /**
@@ -811,17 +815,24 @@ export class MissionControl {
 
   private async wizard(ctx: MissionContext, action: { p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }): Promise<void> {
     // Only the last step, which asks for the task, leaves a launch armed. Change model and Back must not.
-    this.store.clear(wizardKey(ctx.chatId, ctx.threadId));
+    const scope = wizardKey(ctx.chatId, ctx.threadId);
+    this.store.clear(scope);
+    // A later /new in this topic supersedes even a model fetch still in flight.
+    const previous = ctx.group ?? this.interactions.begin(scope, ctx.rowId);
+    const group = { scope, generation: ctx.rowId };
+    const current = () => this.interactions.current(previous, ctx.rowId);
     const surface = this.surface(ctx);
-    const b = (text: string, next: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) => this.button(ctx, surface.cardId, text, next, options);
+    const b = (text: string, next: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) => this.button(ctx, surface.cardId, text, next, { ...options, group });
     const ws = action.w ? this.workspace(ctx, action.w) : undefined;
     if (action.w && (!ws || !this.store.binding(ws.id))) { this.gone(ctx, surface); return; }
     const projects = await this.engine.catalog.projects();
+    if (!current()) return;
     const project = action.p ? projects.find((p) => p.id === action.p) : ws ? projects.find((p) => p.id === this.store.binding(ws.id)!.projectId) : undefined;
     const title = ws ? `New agent · ${ws.conductorWorkspaceName ?? ws.name}` : `New task${project ? ` · ${project.name}` : ""}`;
     const doc = new Doc().title(title);
     // Step 1: where.
     if (!ws && !project) {
+      this.interactions.begin(scope, ctx.rowId);
       const ordered = this.recentProjects(ctx, projects);
       const page = Math.max(0, action.pg ?? 0);
       const shown = ordered.slice(page * PAGE, page * PAGE + PAGE);
@@ -838,6 +849,8 @@ export class MissionControl {
     }
     const catalog = this.engine.models;
     const snapshot = await catalog.snapshot();
+    if (!current()) return;
+    this.interactions.begin(scope, ctx.rowId);
     // Step 2: which model.
     if (!action.m) {
       const choices = catalog.choices(snapshot).filter((choice) => !action.ag || choice.agent === action.ag);
@@ -877,7 +890,7 @@ export class MissionControl {
       return;
     }
     // Step 3: the task itself, as the next message.
-    const wizard: Wizard = { kind: ws ? "thread" : "workspace", projectId: project?.id, trackedId: ws?.id, provider, cardId: surface.cardId,
+    const wizard: Wizard = { group, kind: ws ? "thread" : "workspace", projectId: project?.id, trackedId: ws?.id, provider, cardId: surface.cardId,
       chatId: ctx.chatId, threadId: ctx.threadId, at: this.now() };
     this.store.set(wizardKey(ctx.chatId, ctx.threadId), wizard);
     doc.p({ b: "Model: " }, providerLabel(provider));
@@ -914,10 +927,11 @@ export class MissionControl {
         if (!working.length) { this.refuse(ctx, `Nothing is running in ${name}. Nothing was canceled.`); return; }
         if (working.length > 1) {
           const surface = this.surface(ctx, true, "confirm");
+          const group = this.interactions.begin(`confirm:${ctx.chatId}:${ws.id}:cancel`, ctx.rowId);
           const doc = new Doc().title("Cancel which agent?", name).p("Only the turn you pick is canceled. The other agents keep running.");
           const keyboard = working.map((thread) => [this.button(ctx, surface.cardId, `Cancel · ${clipText(thread.label, 34)}`,
-            { k: "life", w: ws.id, op: "cancel", s: thread.id, ...thread.turn, go: true }, { style: "danger", mutation: true, workspaceId: ws.id })]);
-          keyboard.push([this.button(ctx, surface.cardId, "Keep them running", { k: "abort" })]);
+            { k: "life", w: ws.id, op: "cancel", s: thread.id, ...thread.turn, go: true }, { group, style: "danger", mutation: true, workspaceId: ws.id })]);
+          keyboard.push([this.button(ctx, surface.cardId, "Keep them running", { k: "abort" }, { group })]);
           this.draw(ctx, surface, doc.card(keyboard), { plain: true });
           return;
         }
@@ -1140,6 +1154,8 @@ export class MissionControl {
     const wizard = this.store.get<Wizard>(wizardKey(ctx.chatId, ctx.threadId));
     if (wizard && (!ctx.cardId || wizard.cardId === ctx.cardId)) this.store.clear(wizardKey(ctx.chatId, ctx.threadId));
     if (!ctx.cardId) return;
+    const control = this.store.get<string>(`control-anchor:${ctx.cardId}`);
+    if (control) return this.workspaceCard(ctx, control);
     if (anchorMethod(this.store, ctx.cardId) === "sendMessage") enqueueStatus(this.store, `${ctx.rowId}:aborted`, { anchorId: ctx.cardId, chatId: ctx.chatId, text: "Canceled. Nothing changed." });
     else enqueueCardEdit(this.store, `${ctx.rowId}:aborted`, ctx.cardId, ctx.chatId, new Doc().p({ m: "Canceled. Nothing changed." }).card(), { priority: 0 });
   }
@@ -1151,9 +1167,11 @@ export class MissionControl {
     const label = action.k === "life" ? { cancel: "Cancel turn", stop: "Stop all", sleep: "Sleep", archive: "Archive", restore: "Restore", resume: "Resume" }[action.op]
       : action.k === "thread" ? "Archive thread" : action.k === "move" ? "Move" : "Confirm";
     const workspaceId = "w" in action && typeof action.w === "string" ? action.w : undefined;
+    const purpose = action.k === "life" ? action.op : action.k === "thread" ? `thread:${action.s}` : action.k;
+    const group = this.interactions.begin(`confirm:${ctx.chatId}:${workspaceId}:${purpose}`, ctx.rowId);
     const keyboard: Keyboard = [[
-      this.button(ctx, surface.cardId, label, action, { style: disruptive ? "danger" : "primary", mutation: true, workspaceId }),
-      this.button(ctx, surface.cardId, "Never mind", { k: "abort" }),
+      this.button(ctx, surface.cardId, label, action, { group, style: disruptive ? "danger" : "primary", mutation: true, workspaceId }),
+      this.button(ctx, surface.cardId, "Never mind", { k: "abort" }, { group }),
     ]];
     // A plain message, so the confirmation itself becomes the status of what it started.
     this.draw(ctx, surface, new Doc().p(question).card(keyboard), { plain: true });
@@ -1226,9 +1244,9 @@ export class MissionControl {
   // ── Plumbing ────────────────────────────────────────────────────────────────────────────────────────────────────
 
   private button(ctx: MissionContext, cardId: string | undefined, text: string, action: MissionAction,
-    options: { style?: Button["style"]; mutation?: boolean; workspaceId?: string; sessionId?: string } = {}): Button {
+    options: { style?: Button["style"]; mutation?: boolean; workspaceId?: string; sessionId?: string; group?: InteractionGroup } = {}): Button {
     const id = this.interactions.issue(action, { chatId: ctx.chatId, userId: this.access.ownerUserId ?? (isPrivate(ctx.chatId) ? ctx.chatId : undefined),
-      cardId, workspaceId: options.workspaceId, sessionId: options.sessionId, mutation: options.mutation, reuse: !options.mutation });
+      cardId, group: options.group, workspaceId: options.workspaceId, sessionId: options.sessionId, mutation: options.mutation, reuse: !options.mutation });
     return { text: clipText(text, 60), callback_data: id, ...(options.style ? { style: options.style } : {}) };
   }
 

@@ -802,3 +802,74 @@ for (const operation of ["stop", "external archive"]) {
     assert.ok(!f.messages.some(m => m.content.includes("obsolete")));
   }));
 }
+
+test("a completed launch invalidates sibling models and tuning buttons after restart", () => fixture(async f => {
+  const ws = await f.launch();
+  const topic = { message_thread_id: f.topic(ws) };
+  const card = `update:${await f.say("/new", topic)}:card`;
+  await f.deliver();
+  const sibling = f.button(f.job(card), /claude/);
+  await f.press(card, f.button(f.job(card), /codex/));
+  const change = f.button(f.latest(j => j.statusOf === card).job, /Change model/);
+  await f.say("new task", topic);
+  f.restart();
+  for (const stale of [sibling, change]) {
+    await f.press(card, stale);
+    assert.equal(f.toast(), "Already done.");
+  }
+  await f.say("follow-up", topic);
+  assert.equal(f.mutations.filter(([op]) => op === "createSession").length, 1);
+}));
+
+test("concurrent alternative model presses have a single winner, and a later picker supersedes it", () => fixture(async f => {
+  const ws = await f.launch();
+  const thread = f.topic(ws);
+  const card = `update:${await f.say("/new", { message_thread_id: thread })}:card`;
+  await f.deliver();
+  const data = [/claude/, /codex/].map(pattern => f.button(f.job(card), pattern));
+  const message = { message_id: JSON.parse(f.store.row(card)!.result!).message_id, chat: { id: Number(GROUP) }, message_thread_id: thread };
+  f.store.ingest(data.map((button, i) => ({ update_id: f.nextUpdate(), callback_query: { id: "sim-" + i, data: button, from: { id: OWNER }, message } })));
+  await f.work();
+  assert.equal(f.store.get<any>(`wizard:${GROUP}:${thread}`).provider.agent, "claude");
+  assert.ok(f.calls.some(c => c.method === "answerCallbackQuery" && c.payload.text === "Already done."));
+  const previous = f.button(f.latest(j => j.statusOf === card).job, /Change model/);
+  await f.say("/new", { message_thread_id: thread });
+  await f.press(card, previous);
+  assert.equal(f.toast(), "Already done.");
+  assert.equal(f.commands.mission.wizardPending(GROUP, thread), false);
+}));
+
+test("Never mind and a newer confirmation each invalidate the old Stop all button", () => fixture(async f => {
+  const ws = await f.launch();
+  const card = `update:${await f.say("/status", { message_thread_id: f.topic(ws) })}:card`;
+  await f.deliver();
+  const stop = f.button(f.job(card), /^Stop all/);
+  const open = async () => {
+    await f.press(card, stop);
+    await f.deliver();
+    return f.latest((_, id) => id.endsWith(":confirm"));
+  };
+  const first = await open(), second = await open();
+  await f.press(first.id, f.button(first.job, /^Stop all/));
+  await f.press(second.id, f.button(second.job, /Never mind/));
+  f.restart();
+  await f.press(second.id, f.button(second.job, /^Stop all/));
+  assert.equal(f.store.get(`stop:${ws}`), undefined);
+  assert.ok(!f.mutations.some(([op]) => op === "cancelSession"));
+}));
+
+test("canceling a guided launch redraws the original live controls immediately", () => fixture(async f => {
+  applyTelegramFeatures(f.store, {});
+  const ws = await f.launch();
+  const card = `control:${ws}`;
+  f.commands.mission.tick();
+  await f.deliver();
+  await f.press(card, f.button(f.job(card), /New agent/));
+  await f.deliver();
+  const picker = f.latest(j => j.statusOf === card).job;
+  await f.press(card, f.button(picker, /^Cancel$/));
+  assert.equal(f.store.get<any>(`control-card:${ws}`).view, "card");
+  assert.ok(f.button(f.latest(j => j.statusOf === card).job, /New agent/));
+  await f.press(card, f.button(picker, /codex/));
+  assert.equal(f.commands.mission.wizardPending(GROUP, f.topic(ws)), false);
+}));

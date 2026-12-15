@@ -15,6 +15,8 @@ export interface Interaction<A> {
   cardId?: string;
   workspaceId?: string;
   sessionId?: string;
+  /** All alternatives on one step compete for the same durable claim. */
+  group?: InteractionGroup;
   /** A button that changes something is consumed by its first press. */
   mutation: boolean;
   createdAt: number;
@@ -23,6 +25,9 @@ export interface Interaction<A> {
   /** The queue row that used it. That row may retry what it started; nothing else may. */
   consumedBy?: string;
 }
+
+export interface InteractionGroup { scope: string; generation: string }
+interface GroupState { generation: string; claimedBy?: string; expiresAt: number }
 
 export type InteractionRefusal = "unknown" | "expired" | "foreign" | "consumed";
 
@@ -33,10 +38,24 @@ export const MUTATION_TTL_MS = 30 * 60_000;
 export class Interactions<A> {
   constructor(private readonly store: GatewayStore, private readonly now: () => number = Date.now) {}
 
+  begin(scope: string, generation: string): InteractionGroup {
+    this.store.set(`interaction-group:${scope}`, { generation, expiresAt: this.now() + MUTATION_TTL_MS });
+    return { scope, generation };
+  }
+
+  current(group: InteractionGroup, by?: string): boolean {
+    const state = this.store.get<GroupState>(`interaction-group:${group.scope}`);
+    return state?.generation === group.generation && (!state.claimedBy || state.claimedBy === by);
+  }
+
+  close(group: InteractionGroup): void {
+    if (this.current(group)) this.store.clear(`interaction-group:${group.scope}`);
+  }
+
   issue(action: A, options: { chatId: string; userId?: string; cardId?: string; workspaceId?: string; sessionId?: string;
-    mutation?: boolean; ttlMs?: number; reuse?: boolean }): string {
+    mutation?: boolean; ttlMs?: number; reuse?: boolean; group?: InteractionGroup }): string {
     const now = this.now();
-    const mutation = !!options.mutation;
+    const mutation = !!options.mutation || !!options.group;
     // A card redrawn in place keeps its buttons: the same action on the same card is the same button, until it expires.
     const ref = options.reuse && options.cardId && !mutation
       ? `interaction-ref:${options.cardId}:${createHash("sha256").update(JSON.stringify(action)).digest("base64url").slice(0, 16)}` : undefined;
@@ -48,7 +67,7 @@ export class Interactions<A> {
     const expiresAt = now + (options.ttlMs ?? (mutation ? MUTATION_TTL_MS : NAVIGATION_TTL_MS));
     this.store.set(`interaction:${id}`, {
       action, chatId: options.chatId, userId: options.userId, cardId: options.cardId, workspaceId: options.workspaceId,
-      sessionId: options.sessionId, mutation, createdAt: now, expiresAt,
+      sessionId: options.sessionId, group: options.group, mutation, createdAt: now, expiresAt,
     } satisfies Interaction<A>);
     if (ref) this.store.set(ref, { id, expiresAt });
     return id;
@@ -65,7 +84,8 @@ export class Interactions<A> {
       const sent = this.cardMessageId(interaction.cardId);
       if (sent !== undefined && sent !== context.messageId) return { ok: false, reason: "foreign" };
     }
-    if (interaction.consumedAt) {
+    if (interaction.group && !this.current(interaction.group, context.by)) return { ok: false, reason: "consumed" };
+    if (interaction.consumedAt !== undefined) {
       return interaction.consumedBy === context.by ? { ok: true, id: data, interaction } : { ok: false, reason: "consumed" };
     }
     if (interaction.expiresAt <= this.now()) return { ok: false, reason: "expired" };
@@ -80,8 +100,11 @@ export class Interactions<A> {
     return this.store.db.transaction(() => {
       const interaction = this.store.get<Interaction<A>>(`interaction:${id}`);
       if (!interaction) return false;
-      if (interaction.consumedAt) return interaction.consumedBy === by;
+      const group = interaction.group;
+      if (group && !this.current(group, by)) return false;
+      if (interaction.consumedAt !== undefined) return interaction.consumedBy === by;
       if (interaction.expiresAt <= this.now()) return false;
+      if (group) this.store.set(`interaction-group:${group.scope}`, { generation: group.generation, claimedBy: by, expiresAt: interaction.expiresAt });
       this.store.set(`interaction:${id}`, { ...interaction, consumedAt: this.now(), consumedBy: by });
       return true;
     })();
@@ -91,7 +114,7 @@ export class Interactions<A> {
   release(id: string, by: string): void {
     this.store.db.transaction(() => {
       const interaction = this.store.get<Interaction<A>>(`interaction:${id}`);
-      if (!interaction?.consumedAt || interaction.consumedBy !== by) return;
+      if (!interaction?.consumedAt || interaction.consumedBy !== by || interaction.group) return;
       const { consumedAt: _at, consumedBy: _by, ...unused } = interaction;
       this.store.set(`interaction:${id}`, unused);
     })();
@@ -101,7 +124,7 @@ export class Interactions<A> {
   prune(): void {
     this.store.assertWriter?.();
     const cutoff = this.now() - 24 * 3600_000;
-    this.store.db.prepare("DELETE FROM gateway_state WHERE (key LIKE 'interaction:ix:%' OR key LIKE 'interaction-ref:%') AND json_extract(value,'$.expiresAt')<?").run(cutoff);
+    this.store.db.prepare("DELETE FROM gateway_state WHERE (key LIKE 'interaction:ix:%' OR key LIKE 'interaction-ref:%' OR key LIKE 'interaction-group:%') AND json_extract(value,'$.expiresAt')<?").run(cutoff);
   }
 
   private cardMessageId(cardId: string): number | undefined {
