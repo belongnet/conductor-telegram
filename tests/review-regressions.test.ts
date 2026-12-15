@@ -652,3 +652,153 @@ test("linked turns with native ids finish once each, even across restarts", () =
   }
   assert.equal(f.store.db.prepare("SELECT count(*) FROM gateway_activity WHERE kind='finished'").pluck().get(), 2);
 }));
+
+function pauseCall(f: Fixture, method: string) {
+  const original = f.api[method];
+  let started!: () => void, release!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  f.api[method] = async (...args) => {
+    f.api[method] = original;
+    started();
+    await released;
+    return original(...args);
+  };
+  return { waiting, release };
+}
+
+const cloudStep = (f: Fixture) => processQueue(f.store, ["cloud"], row => f.engine.action(row));
+
+test("sleep wins over an in-flight transcript lookup and preserves the next request", () => fixture(async f => {
+  const ws = await f.launch();
+  const lookup = pauseCall(f, "getMessage");
+  f.engine.queue("old", { type: "send", trackedId: ws, prompt: "obsolete" });
+  const sending = cloudStep(f);
+  await lookup.waiting;
+  const sleep = pauseCall(f, "sleepWorkspace");
+  f.engine.queue("sleep", { type: "sleep", trackedId: ws });
+  const sleeping = cloudStep(f);
+  await sleep.waiting;
+  f.engine.queue("new", { type: "send", trackedId: ws, prompt: "later" });
+  sleep.release();
+  await sleeping;
+  lookup.release();
+  await sending;
+  assert.ok(f.store.get(`sleeping:${ws}`));
+  assert.equal(f.messages.length, 1);
+  f.restart();
+  await f.work();
+  assert.equal(f.messages.length, 2);
+  assert.match(f.messages[1].content, /^later/);
+}));
+
+test("sleep waits for a submitted message and reconciles a lost receipt after restart", () => fixture(async f => {
+  const ws = await f.launch();
+  const post = f.api.sendMessage;
+  f.api.sendMessage = async input => {
+    await post(input);
+    f.status.set("s1", "working");
+    throw new Error("lost receipt");
+  };
+  const call = pauseCall(f, "sendMessage");
+  f.engine.queue("sent", { type: "send", trackedId: ws, prompt: "submitted" });
+  const sending = cloudStep(f);
+  await call.waiting;
+  f.engine.queue("sleep", { type: "sleep", trackedId: ws });
+  await cloudStep(f);
+  assert.equal(f.mutations.some(([op]) => op === "sleepWorkspace"), false);
+  call.release();
+  await sending;
+  f.restart();
+  await f.work();
+  assert.equal(f.store.row("sent")?.state, "done");
+  assert.equal(f.store.get<any>("session:s1").sentMessageId, f.messages[1].id);
+  assert.deepEqual(f.mutations.slice(-3).map(([op]) => op), ["sendMessage", "cancelSession", "sleepWorkspace"]);
+  assert.ok(f.store.get(`sleeping:${ws}`));
+}));
+
+for (const control of ["cancel", "sleep"] as const) {
+  test(`a rejected ${control} leaves an active session nonterminal`, () => fixture(async f => {
+    const ws = await f.launch();
+    f.status.set("s1", "working");
+    f.api.cancelSession = async () => { throw new ConductorApiError("unavailable", 503, true); };
+    f.engine.queue("control", { type: control, trackedId: ws });
+    await cloudStep(f);
+    assert.equal(f.store.get<any>("session:s1").terminal, false);
+    assert.equal(f.store.get<any>("session:s1").stopped, false);
+    assert.equal(f.store.get(`sleeping:${ws}`), undefined);
+  }));
+}
+
+test("an idle session stays live after a refused sleep and settles after a lost sleep response", () => fixture(async f => {
+  const ws = await f.launch();
+  f.api.sleepWorkspace = async () => { throw new Error("connection lost"); };
+  f.engine.queue("sleep", { type: "sleep", trackedId: ws });
+  await cloudStep(f);
+  assert.equal(f.store.get<any>("session:s1").terminal, false);
+  f.api.getWorkspaceStatus = async () => ({ workspaceId: "w1", status: "sleeping" });
+  await f.work();
+  assert.ok(f.store.get(`sleeping:${ws}`));
+  assert.equal(f.store.get<any>("session:s1").terminal, true);
+}));
+
+test("a retried cancellation never follows a newer submission in the same session", () => fixture(async f => {
+  const ws = await f.launch();
+  f.status.set("s1", "working");
+  const status = f.api.getSessionStatus;
+  f.api.getSessionStatus = async () => { throw new ConductorApiError("unavailable", 503, true); };
+  f.engine.queue("cancel", { type: "cancel", trackedId: ws });
+  await cloudStep(f);
+  f.api.getSessionStatus = status;
+  f.engine.queue("next", { type: "send", trackedId: ws, prompt: "newer" });
+  await cloudStep(f);
+  assert.equal(f.messages.length, 2);
+  f.restart();
+  await f.work();
+  assert.equal(f.status.get("s1"), "working");
+  assert.equal(f.mutations.some(([op]) => op === "cancelSession"), false);
+}));
+
+test("a cancel confirmation binds the native turn when a session is reused outside Telegram", () => fixture(async f => {
+  const ws = await f.launch();
+  f.status.set("s1", "working");
+  let turnId = "original";
+  f.api.getSessionMessageTail = async () => [{ type: "agent", content: { turnId } }];
+  const card = `update:${await f.say("/status", { message_thread_id: f.topic(ws) })}:card`;
+  await f.deliver();
+  await f.press(card, f.button(f.job(card), /^Cancel turn/));
+  const confirm = f.latest((_, id) => id.endsWith(":confirm"));
+  await f.deliver();
+  turnId = "newer";
+  await f.press(confirm.id, f.button(confirm.job, /^Cancel turn/));
+  assert.equal(f.status.get("s1"), "working");
+  assert.equal(f.mutations.some(([op]) => op === "cancelSession"), false);
+}));
+
+for (const operation of ["stop", "external archive"]) {
+  test(`a thread choice waiting on Conductor cannot survive ${operation} and restoration`, () => fixture(async f => {
+    const ws = await f.launch();
+    f.store.bind(ws, { ...f.store.binding(ws)!, synced: true });
+    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.1-sol" });
+    const id = await f.say("obsolete", { message_thread_id: f.topic(ws) });
+    const anchor = `update:${id}:action:choose-thread:0`;
+    await f.deliver();
+    const paused = pauseCall(f, "getSession");
+    const choosing = f.press(anchor, f.button(f.job(anchor), /Second/));
+    await paused.waiting;
+    if (operation === "stop") {
+      f.engine.queue("stop", { type: "stop", trackedId: ws });
+      await cloudStep(f);
+      assert.equal(f.engine.resume("resume", ws, { sessionId: "s1" }), "queued");
+    } else {
+      f.engine.retire(ws, "archived");
+      f.engine.queue("restore", { type: "restore", trackedId: ws });
+      await cloudStep(f);
+      assert.equal(getWorkspace(ws)?.archivedAt, null);
+    }
+    paused.release();
+    await choosing;
+    assert.equal(f.store.row(`update:${id}:action:selected`), undefined);
+    assert.ok(!f.messages.some(m => m.content.includes("obsolete")));
+  }));
+}

@@ -50,6 +50,10 @@ export interface CloudAction {
   provider?: Provider; fileIds?: string[]; reviewHead?: string; recovery?: boolean; episode?: string;
   previousMessageId?: string;
   mediaPending?: boolean; previousSessionId?: string;
+  sleepGeneration?: number;
+  cancelTurnKey?: string;
+  cancelNativeId?: string | null;
+  cancelAttempted?: boolean;
   legacyRequestId?: string; legacyTerminal?: PendingCloudTerminalIntent;
   /** Queue row id of the acknowledgement that serves as this turn's status card. */
   statusId?: string;
@@ -258,6 +262,11 @@ export class CloudEngine {
   }
 
   queue(id: string, action: CloudAction): void {
+    this.store.db.transaction(() => this.enqueueAction(id, action))();
+  }
+
+  private enqueueAction(id: string, action: CloudAction): void {
+    if (this.store.row(id)) return;
     // Freeze an explicit Telegram selection before media preparation or queue delays.
     const binding = this.store.binding(action.trackedId);
     const selected = this.store.get<string>(`selected-thread:${action.trackedId}`);
@@ -267,7 +276,15 @@ export class CloudEngine {
       action = {...action, sessionId: selected};
     }
     // Cancel one thread: the thread is the one selected when cancel was asked for, including on a later retry.
-    if (action.type === "cancel" && !action.sessionId && binding?.sessionId) action = {...action, sessionId: binding.sessionId};
+    if (action.type === "cancel") {
+      const sessionId = action.sessionId ?? binding?.sessionId;
+      if (sessionId) action = { ...action, sessionId, cancelTurnKey: action.cancelTurnKey ?? this.turnKey(sessionId) };
+    }
+    // Timestamp ties are common within one Telegram update batch. The queue transaction defines the boundary.
+    const generationKey = `sleep-generation:${action.trackedId}`;
+    let generation = this.store.get<number>(generationKey) ?? 0;
+    if (action.type === "sleep") this.store.set(generationKey, ++generation);
+    if (generation) action = { ...action, sleepGeneration: generation };
     // Stop fences are synchronous, ahead of any already-running network request.
     if (action.type === "stop" || action.type === "archive") {
       const binding = this.store.binding(action.trackedId);
@@ -287,8 +304,7 @@ export class CloudEngine {
     const ws = getWorkspace(action.trackedId);
     if (!ws) throw new TerminalError("This workspace's record no longer exists. Start again with /run <project> <task>.");
     if (!["stop", "archive", "sleep", "restore"].includes(action.type) && this.stopped(row, action)) return;
-    // A send queued before sleep must not wake the workspace when its retry becomes due. The next message, queued after, does.
-    if (this.queuedBeforeSleep(row, action)) return;
+    if (this.deferSubmission(row, action)) return;
     if (ws.archivedAt && !["stop", "archive", "restore"].includes(action.type)) {
       throw new TerminalError("This workspace is no longer available. Start again with /run <project> <task>.");
     }
@@ -403,6 +419,7 @@ export class CloudEngine {
       // Pre-upgrade sends without a frozen target must never be replayed into a newly chosen thread.
       if (this.store.get(`send-attempted:${row.id}`)) throw new TerminalError("Submission has no recorded thread. Reconcile the existing receipt before retrying.");
       const sessions = (await this.api.listWorkspaceSessions(binding.workspaceId)).filter(s => !s.archivedAt);
+      if (this.stopped(row, action) || this.deferSubmission(row, action)) return null;
       const selected = this.store.get<string>(`selected-thread:${action.trackedId}`);
       if (!selected || selected !== binding.sessionId || !sessions.some(s => s.id === selected)) {
         if (!sessions.length) throw new TerminalError("No visible Conductor threads remain in this workspace.");
@@ -588,6 +605,8 @@ export class CloudEngine {
     if (!ws || ws.archivedAt) return;
     this.store.assertWriter?.();
     this.store.db.transaction(() => {
+      // Discovery can retire work without a Telegram archive command.
+      this.store.set(`choice-generation:${trackedId}`, (this.store.get<number>(`choice-generation:${trackedId}`) ?? 0) + 1);
       this.store.db.prepare("UPDATE gateway_credentials SET revoked=1 WHERE workspace_id=?").run(trackedId);
       this.store.clear(`created-link:${trackedId}`);
       // Nothing waits for a topic that will not open now: a late message for retired work is dropped at delivery.
@@ -915,7 +934,7 @@ export class CloudEngine {
         if (matches.length !== 1) throw new Error("Session creation is uncertain; no duplicate will be started");
         sessionId = matches[0].id;
       } else {
-        if (this.stopped(row, action)) return;
+        if (this.stopped(row, action) || this.deferSubmission(row, action)) return;
         this.store.set(`session-attempt:${row.id}`, true);
         try {
           const created = await this.api.createSession({ workspaceId: binding.workspaceId, name,
@@ -976,6 +995,7 @@ export class CloudEngine {
   }
 
   private async send(row: QueueRow, action: CloudAction, binding: CloudBinding, sessionId: string, sessionWasWorking: boolean): Promise<void> {
+    if (this.deferSubmission(row, action, sessionId)) return;
     const nativeSession = binding.synced ? await this.api.getSession(sessionId) : undefined;
     if (nativeSession?.archivedAt) throw new TerminalError("This Conductor thread was archived. Select a visible thread with /threads.");
     const nativeProvider = nativeSession ? nativeSessionProvider(nativeSession) : undefined;
@@ -1015,6 +1035,7 @@ export class CloudEngine {
       this.store.set(`send:${row.id}`, payload);
       this.store.clear(`attachments:${row.id}`);
     }
+    if (this.deferSubmission(row, action, sessionId)) return;
     const existing = await findSubmittedMessage(this.api, sessionId, payload.messageId);
     if (existing && !messageContainsExactText(existing.content, payload.message)) throw new TerminalError("Message identity mismatch");
     if (this.stopped(row, action, !!existing)) { await this.api.cancelSession(sessionId); return; }
@@ -1024,6 +1045,7 @@ export class CloudEngine {
         const first = this.store.get<string>(`send-error:${row.id}`);
         throw new Error(`Submission receipt is uncertain; no command will be replayed${first ? `: ${safeDetail(first)}` : ""}`);
       }
+      if (this.deferSubmission(row, action, sessionId)) return;
       this.bridge.refreshQueuedLinks(payload.message, action.trackedId);
       this.store.set(`send-attempted:${row.id}`, true);
       try {
@@ -1090,43 +1112,92 @@ export class CloudEngine {
     this.status(`${row.id}:sent`, action.trackedId, statusId, receipt, sessionId);
   }
 
-  /** A cloud or media job queued before this workspace was put to sleep. The next message, queued after, is what wakes it. */
-  private queuedBeforeSleep(row: QueueRow, action: CloudAction): boolean {
-    if (["stop", "archive", "sleep", "restore", "cancel"].includes(action.type)) return false;
-    const sleptAt = this.store.get<number>(`sleeping:${action.trackedId}`);
-    return !!sleptAt && row.created_at < sleptAt;
+  /** Control rows run on a separate lane. Recheck at each irreversible step, including after transcript reads. */
+  private pendingControl(trackedId: string, sessionId?: string, submitting = false): boolean {
+    return !!this.store.db.prepare(`SELECT 1 FROM gateway_queue WHERE kind='cloud' AND conversation=?
+      AND state IN ('pending','running') AND (json_extract(payload,'$.type')='sleep' OR
+      (json_extract(payload,'$.type')='cancel' AND json_extract(payload,'$.sessionId')=?
+        AND (?=0 OR (state='running' AND json_extract(payload,'$.cancelAttempted')=1)))) LIMIT 1`)
+      .get(`${trackedId}:control`, sessionId ?? null, Number(submitting));
   }
 
-  /** Drops work that was already waiting when sleep committed, so a delayed retry cannot wake the workspace. */
-  private dropQueuedBeforeSleep(trackedId: string, exceptId: string): void {
-    const rows = this.store.db.prepare(`SELECT id,payload FROM gateway_queue WHERE kind IN ('cloud','media') AND state='pending' AND id!=?
-      AND (json_extract(payload,'$.trackedId')=? OR json_extract(payload,'$.action.trackedId')=?)`).all(exceptId, trackedId, trackedId) as Array<{ id: string; payload: string }>;
-    for (const pending of rows) {
-      let type = "";
-      try {
-        const payload = JSON.parse(pending.payload);
-        type = payload.type ?? payload.action?.type ?? "";
-      } catch { /* Unreadable work is dropped with the rest. */ }
-      if (["stop", "archive", "cancel", "sleep", "restore"].includes(type)) continue;
-      this.store.finish(pending.id, { suppressed: "Not sent: the workspace was put to sleep" });
+  private deferSubmission(row: QueueRow, action: CloudAction, sessionId?: string): boolean {
+    if (!["send", "thread", "review", "launch"].includes(action.type)) return false;
+    // An attempted POST can only reconcile its receipt. Sleep waits for it below.
+    if (this.store.get(`send-attempted:${row.id}`)) return false;
+    const committed = this.store.get<number>(`slept-generation:${action.trackedId}`);
+    if (committed !== undefined ? (action.sleepGeneration ?? 0) < committed
+        : action.sleepGeneration === undefined && row.created_at < (this.store.get<number>(`sleeping:${action.trackedId}`) ?? 0)) {
+      this.store.finish(row.id, { suppressed: "Not sent: the workspace was put to sleep" });
+      return true;
     }
+    if (!this.pendingControl(action.trackedId, sessionId ?? action.sessionId, true)) return false;
+    this.store.retry(row.id, "Waiting for workspace controls to settle", 1000);
+    return true;
   }
 
-  /**
-   * Cancels one thread's current turn and nothing else: other threads keep running and the workspace takes new work.
-   * A working thread is fenced first, so the poll that sees its turn end never takes that for a stall and continues it.
-   * An idle thread is not fenced: a reply already in the transcript can still be recorded as finished.
-   */
+  /** A POST already on the wire has to settle before we inspect running sessions and put them to sleep. */
+  private submissionOutstanding(trackedId: string, sessionId?: string): boolean {
+    const pending = this.store.db.prepare(`SELECT q.state FROM gateway_queue q
+      JOIN gateway_state a ON a.key='send-attempted:'||q.id AND a.value='true'
+      WHERE q.kind='cloud' AND q.conversation=? AND q.state IN ('pending','running','blocked')
+      AND (? IS NULL OR json_extract(q.payload,'$.sessionId')=? OR json_extract(q.payload,'$.sessionId') IS NULL)
+      LIMIT 1`).get(trackedId, sessionId ?? null, sessionId ?? null) as { state: string } | undefined;
+    if (pending?.state === "blocked") throw new TerminalError("A submission has an uncertain receipt. Reconcile it before retrying this control.");
+    return !!pending;
+  }
+
+  /** The local submission id stays stable when the later native turn id arrives. */
+  turnKey(sessionId: string): string {
+    const state = this.store.get<SessionState>(`session:${sessionId}`);
+    return state?.sentMessageId ?? state?.observationId ?? state?.turnId ?? String(state?.sentAt ?? "");
+  }
+
+  async remoteTurnId(sessionId: string): Promise<string | null> {
+    const tail = await this.api.getSessionMessageTail(sessionId, 20);
+    return tail.map(nativeTurnId).filter(Boolean).at(-1) ?? null;
+  }
+
+  private saveAction(row: QueueRow, action: CloudAction): void {
+    this.store.assertWriter?.();
+    this.store.db.prepare("UPDATE gateway_queue SET payload=? WHERE id=?").run(JSON.stringify(action), row.id);
+  }
+
+  private markCanceled(sessionId: string, turnKey: string): void {
+    const state = this.store.get<SessionState>(`session:${sessionId}`);
+    if (state && this.turnKey(sessionId) === turnKey) this.store.set(`session:${sessionId}`, { ...state, stopped: true, terminal: true });
+  }
+
+  /** A lost response may mean Conductor already canceled the turn. Never mark a still-working turn terminal. */
+  private async cancelWorking(sessionId: string, turnKey: string): Promise<number> {
+    let dropped = 0;
+    try {
+      const receipt = await this.api.cancelSession(sessionId, { retrySafe: false });
+      dropped = receipt.canceledQueuedMessages;
+      if (receipt.status === "working") throw new Error("Cancellation is still settling");
+    } catch (error) {
+      if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) {
+        const actual = await this.api.getSessionStatus(sessionId);
+        if (actual.status !== "idle" || conductorApiRejected(error)) throw error;
+      }
+    }
+    this.markCanceled(sessionId, turnKey);
+    return dropped;
+  }
+
   private async cancelTurn(row: QueueRow, action: CloudAction, binding: CloudBinding): Promise<void> {
-    // Freeze the thread before any call that can fail and retry. A later selection change must not retarget this cancel.
-    let sessionId = action.sessionId;
-    if (!sessionId) {
-      const selected = binding.sessionId;
-      if (!selected) throw new TerminalError("This workspace has no thread to cancel.");
-      sessionId = selected;
-      action = { ...action, sessionId };
-      this.store.assertWriter?.();
-      this.store.db.prepare("UPDATE gateway_queue SET payload=? WHERE id=?").run(JSON.stringify(action), row.id);
+    const sessionId = action.sessionId ?? binding.sessionId;
+    if (!sessionId) throw new TerminalError("This workspace has no thread to cancel.");
+    const turnKey = action.cancelTurnKey ?? this.turnKey(sessionId);
+    if (action.cancelTurnKey === undefined) {
+      action = { ...action, sessionId, cancelTurnKey: turnKey };
+      this.saveAction(row, action);
+    }
+    const superseded = () => this.status(`${row.id}:done`, action.trackedId, action.statusId,
+      "That turn has changed. Nothing else was canceled. Check /status before canceling again.", sessionId);
+    if (this.turnKey(sessionId) !== turnKey) return superseded();
+    if (this.submissionOutstanding(action.trackedId, sessionId)) {
+      this.store.retry(row.id, "Waiting for the previous submission", 1000); return;
     }
     let status: Awaited<ReturnType<ConductorApiClient["getSessionStatus"]>>;
     try { status = await this.api.getSessionStatus(sessionId); }
@@ -1138,14 +1209,17 @@ export class CloudEngine {
     const state = this.store.get<SessionState>(`session:${sessionId}`);
     const session = await this.api.getSession(sessionId).catch(() => undefined);
     const thread = session ? threadLabel(session.name, session.model ?? session.resolvedModel ?? state?.model) : "this thread";
-    // Conductor also drops the messages queued behind the turn, and says how many.
-    // An idle thread is left alone: its reply may still be waiting for the poll that records completion.
     let dropped = 0;
     if (status.status === "working") {
-      if (state) this.store.set(`session:${sessionId}`, { ...state, stopped: true, terminal: true });
-      try { dropped = (await this.api.cancelSession(sessionId)).canceledQueuedMessages ?? 0; }
-      catch (error) { if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) throw error; }
+      const nativeId = await this.remoteTurnId(sessionId);
+      if (this.turnKey(sessionId) !== turnKey || (action.cancelNativeId !== undefined && nativeId !== action.cancelNativeId) ||
+          (action.cancelAttempted && !nativeId) || this.submissionOutstanding(action.trackedId, sessionId)) return superseded();
+      // The endpoint cancels a session, so retries must come back through these checks, never the HTTP client's loop.
+      this.saveAction(row, { ...action, cancelNativeId: nativeId, cancelAttempted: true });
+      dropped = await this.cancelWorking(sessionId, turnKey);
       recordActivity(this.store, { key: `canceled:${row.id}`, workspaceId: action.trackedId, sessionId, kind: "canceled" });
+    } else if (action.cancelAttempted && status.status === "idle") {
+      this.markCanceled(sessionId, turnKey);
     }
     // The newest of them is the turn this thread last sent: its card says it never ran, rather than "Sent to …".
     if (dropped && state?.statusId && state.statusId !== action.statusId) {
@@ -1158,32 +1232,47 @@ export class CloudEngine {
       : `Nothing was running in ${thread}. Nothing was canceled.`, sessionId);
   }
 
-  /**
-   * Puts a workspace to sleep. Its turns are ended first and fenced, so the poller never mistakes the sleep for a
-   * stalled task and wakes it with a continuation. The next message wakes it.
-   */
   private async sleep(row: QueueRow, action: CloudAction, binding: CloudBinding): Promise<void> {
+    if (this.submissionOutstanding(action.trackedId)) {
+      this.store.retry(row.id, "Waiting for the previous submission", 1000); return;
+    }
     const sessions = await this.api.listWorkspaceSessions(binding.workspaceId);
     for (const session of sessions) {
-      const state = this.store.get<SessionState>(`session:${session.id}`);
-      if (state && !state.terminal) this.store.set(`session:${session.id}`, { ...state, stopped: true, terminal: true });
-      const status = await this.api.getSessionStatus(session.id).catch(() => undefined);
-      if (status?.status === "working") {
-        try { await this.api.cancelSession(session.id); }
-        catch (error) { if (!(conductorApiRejected(error) && [404, 410].includes(error.status ?? 0))) throw error; }
-      }
+      const status = await this.api.getSessionStatus(session.id);
+      if (status.workspaceId !== binding.workspaceId) throw new TerminalError("Session belongs to another cloud workspace");
+      if (status.status === "working") await this.cancelWorking(session.id, this.turnKey(session.id));
     }
-    const result = await this.api.sleepWorkspace(binding.workspaceId);
+    let result;
+    try { result = await this.api.sleepWorkspace(binding.workspaceId); }
+    catch (error) {
+      const actual = await this.api.getWorkspaceStatus(binding.workspaceId);
+      if (actual.status !== "sleeping" && actual.status !== "archived") throw error;
+      result = actual;
+    }
     if (result.status === "archived") {
       this.retire(action.trackedId, "archived");
       this.status(`${row.id}:done`, action.trackedId, action.statusId, "Conductor reports this workspace archived. Use /restore to bring it back.");
       return;
     }
-    this.store.set(`sleeping:${action.trackedId}`, Date.now());
-    this.dropQueuedBeforeSleep(action.trackedId, row.id);
-    if (!this.store.get(`stop:${action.trackedId}`)) updateWorkspaceStatus(action.trackedId, "done");
-    recordActivity(this.store, { key: `slept:${row.id}`, workspaceId: action.trackedId, kind: "slept" });
-    this.status(`${row.id}:done`, action.trackedId, action.statusId, "Workspace is sleeping. Send a message to wake it.");
+    this.store.db.transaction(() => {
+      const id = action.trackedId;
+      const generation = action.sleepGeneration ?? 1;
+      if (!action.sleepGeneration) this.store.set(`sleep-generation:${id}`, generation);
+      this.store.set(`slept-generation:${id}`, generation);
+      this.store.set(`sleeping:${id}`, Date.now());
+      this.store.set(`choice-generation:${id}`, (this.store.get<number>(`choice-generation:${id}`) ?? 0) + 1);
+      for (const session of sessions) this.markCanceled(session.id, this.turnKey(session.id));
+      // Media and cloud rows share the reservation's generation. Later owner messages survive, even in the same ms.
+      const older = this.store.db.prepare(`SELECT id FROM gateway_queue WHERE kind IN ('cloud','media') AND state='pending'
+        AND (json_extract(payload,'$.trackedId')=? OR json_extract(payload,'$.action.trackedId')=?)
+        AND coalesce(json_extract(payload,'$.type'),json_extract(payload,'$.action.type')) IN ('send','thread','review','launch')
+        AND coalesce(json_extract(payload,'$.sleepGeneration'),json_extract(payload,'$.action.sleepGeneration'),0)<?`)
+        .all(id, id, generation) as Array<{ id: string }>;
+      for (const old of older) this.store.finish(old.id, { suppressed: "Not sent: the workspace was put to sleep" });
+      if (!this.store.get(`stop:${id}`)) updateWorkspaceStatus(id, "done");
+      recordActivity(this.store, { key: `slept:${row.id}`, workspaceId: id, kind: "slept" });
+      this.status(`${row.id}:done`, id, action.statusId, "Workspace is sleeping. Send a message to wake it.");
+    })();
   }
 
   /**
@@ -1489,6 +1578,7 @@ export class CloudEngine {
         }
         continue;
       }
+      if (this.pendingControl(trackedId, session.id)) continue;
       const pendingQuestion = this.store.db.prepare("SELECT 1 FROM decisions WHERE workspace_id=? AND answered_at IS NULL LIMIT 1").get(trackedId);
       const dormant = lifecycle.status === "sleeping" || lifecycle.status === "unstarted";
       if (status.status === "idle" && !state.nativeFailure && messages.length < 100 && !pendingQuestion && state.seenReply && (!dormant || state.nativeCompleted)) {
@@ -1576,7 +1666,7 @@ export class CloudEngine {
   private currentTurn(sessionId: string, state: SessionState): boolean {
     const current = this.store.get<SessionState>(`session:${sessionId}`);
     return !!current && current.sentMessageId === state.sentMessageId && current.episode === state.episode &&
-      !current.stopped && !this.store.get(`stop:${state.trackedId}`);
+      !current.stopped && !this.pendingControl(state.trackedId, sessionId) && !this.store.get(`stop:${state.trackedId}`);
   }
 
   private recoveryFileIds(state: Pick<SessionState, "trackedId" | "episode" | "fileIds">): string[] {

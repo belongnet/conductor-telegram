@@ -669,13 +669,13 @@ export class ConductorApiClient {
   }
 
   async cancelSession(
-    sessionId: string
+    sessionId: string, options: { retrySafe?: boolean } = {}
   ): Promise<z.infer<typeof SessionCancelSchema>> {
     const result = await this.request(
       "POST",
       `/v0/sessions/${encodeURIComponent(sessionId)}/cancel`,
       SessionCancelSchema,
-      { body: {}, retrySafe: true }
+      { body: {}, retrySafe: options.retrySafe ?? true }
     );
     assertApiIdentity("session", sessionId, result.sessionId);
     return result;

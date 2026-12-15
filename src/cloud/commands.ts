@@ -237,6 +237,10 @@ export class CloudCommands {
         this.store.db.transaction(() => {
           if (selectedActionId && this.store.get(selectedActionId)) return;
           if (this.store.get(`stop:${selection.trackedId}`) || getWorkspace(selection.trackedId)?.archivedAt) return;
+          // The status and session reads above can span an entire stop/resume or archive/restore cycle.
+          if (selectedActionId && (selection.generation ?? 0) !== (this.store.get<number>(`choice-generation:${selection.trackedId}`) ?? 0)) {
+            reply("This saved message is no longer available. Send it again or use /threads."); return;
+          }
           this.store.bind(selection.trackedId, { ...this.store.binding(selection.trackedId)!, ...provider, sessionId: selection.sessionId });
           this.store.set(`selected-thread:${selection.trackedId}`, selection.sessionId);
           if (selectedActionId && action) {

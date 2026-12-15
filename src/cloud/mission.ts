@@ -45,7 +45,7 @@ export type MissionAction =
   | { k: "threads"; w: string; arc?: boolean }
   | { k: "thread"; w: string; s: string; op: "select" | "archive" | "reopen"; go?: boolean }
   | { k: "new"; p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }
-  | { k: "life"; w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string }
+  | { k: "life"; w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string; cancelTurnKey?: string; cancelNativeId?: string | null }
   | { k: "review"; w: string }
   | { k: "preview"; w: string; port?: number | null }
   | { k: "sections"; w?: string }
@@ -891,7 +891,7 @@ export class MissionControl {
     this.draw(ctx, surface, doc.card(keyboard));
   }
 
-  private async lifecycle(ctx: MissionContext, action: { w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string }): Promise<void> {
+  private async lifecycle(ctx: MissionContext, action: { w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string; cancelTurnKey?: string; cancelNativeId?: string | null }): Promise<void> {
     const ws = this.workspace(ctx, action.w, action.op === "restore");
     const binding = ws ? this.store.binding(ws.id) : undefined;
     if (!ws) { this.gone(ctx, this.surface(ctx, true, "life")); return; }
@@ -903,8 +903,8 @@ export class MissionControl {
       if (action.op === "cancel" && action.s) {
         // A named thread: the reply was to its message. Its own name goes in the question.
         const thread = (await this.threadStates(binding.workspaceId)).find((entry) => entry.id === action.s);
-        if (thread && !thread.working) { this.refuse(ctx, `Nothing is running in ${thread.label}. Nothing was canceled.`); return; }
-        this.confirm(ctx, { k: "life", ...action, go: true }, `Cancel the current turn of ${thread?.label ?? "this thread"} in ${name}? Other agents keep running.`);
+        if (!thread?.working) { this.refuse(ctx, `Nothing is running in ${thread?.label ?? "this thread"}. Nothing was canceled.`); return; }
+        this.confirm(ctx, { k: "life", ...action, ...thread.turn, go: true }, `Cancel the current turn of ${thread.label} in ${name}? Other agents keep running.`);
         return;
       }
       if (action.op === "cancel") {
@@ -916,12 +916,12 @@ export class MissionControl {
           const surface = this.surface(ctx, true, "confirm");
           const doc = new Doc().title("Cancel which agent?", name).p("Only the turn you pick is canceled. The other agents keep running.");
           const keyboard = working.map((thread) => [this.button(ctx, surface.cardId, `Cancel · ${clipText(thread.label, 34)}`,
-            { k: "life", w: ws.id, op: "cancel", s: thread.id, go: true }, { style: "danger", mutation: true, workspaceId: ws.id })]);
+            { k: "life", w: ws.id, op: "cancel", s: thread.id, ...thread.turn, go: true }, { style: "danger", mutation: true, workspaceId: ws.id })]);
           keyboard.push([this.button(ctx, surface.cardId, "Keep them running", { k: "abort" })]);
           this.draw(ctx, surface, doc.card(keyboard), { plain: true });
           return;
         }
-        action = { ...action, s: working[0].id };
+        action = { ...action, s: working[0].id, ...working[0].turn };
         this.confirm(ctx, { k: "life", ...action, go: true }, `Cancel the current turn of ${working[0].label} in ${name}? Other agents keep running.`);
         return;
       }
@@ -957,7 +957,8 @@ export class MissionControl {
       }
       return;
     }
-    this.engine.queue(id, { type: action.op, trackedId: ws.id, sessionId: action.op === "cancel" ? action.s : undefined, statusId });
+    this.engine.queue(id, { type: action.op, trackedId: ws.id, sessionId: action.op === "cancel" ? action.s : undefined,
+      cancelTurnKey: action.cancelTurnKey, cancelNativeId: action.cancelNativeId, statusId });
   }
 
   private review(ctx: MissionContext, trackedId: string): void {
@@ -1359,13 +1360,15 @@ export class MissionControl {
     });
   }
 
-  private async threadStates(workspaceId: string): Promise<Array<{ id: string; label: string; working: boolean }>> {
+  private async threadStates(workspaceId: string) {
     const sessions = (await this.engine.reads.sessions(workspaceId)).filter((session) => !session.archivedAt);
-    return Promise.all(sessions.map(async (session) => ({
-      id: session.id,
-      label: threadLabel(session.name, session.model ?? session.resolvedModel),
-      working: (await this.engine.reads.sessionStatus(session.id).catch(() => undefined))?.status === "working",
-    })));
+    return Promise.all(sessions.map(async session => {
+      const cancelTurnKey = this.engine.turnKey(session.id);
+      const status = await this.engine.reads.sessionStatus(session.id).catch(() => undefined);
+      const working = status?.status === "working" && status.workspaceId === workspaceId;
+      return { id: session.id, label: threadLabel(session.name, session.model ?? session.resolvedModel), working,
+        turn: working ? { cancelTurnKey, cancelNativeId: await this.engine.remoteTurnId(session.id) } : undefined };
+    }));
   }
 
   /** Starts a guided launch from `/new [project]`. A project that does not resolve falls back to the picker. */
