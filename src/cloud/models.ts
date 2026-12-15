@@ -62,8 +62,21 @@ export class ModelCatalog {
     return this.providers[0];
   }
 
+  private enabled(agent: string): boolean {
+    return this.providers.some(provider => provider.agent === agent);
+  }
+
+  /** A restart can narrow the provider allowlist while a previous catalog is still fresh. */
+  private cached(): ModelCatalogSnapshot | undefined {
+    const snapshot = this.store.get<ModelCatalogSnapshot>(CATALOG_KEY);
+    if (!snapshot) return undefined;
+    if (snapshot.source === "gateway") return this.gatewaySnapshot(snapshot.favorites, snapshot.at);
+    return { ...snapshot, agents: snapshot.agents.filter(a => this.enabled(a.agent)),
+      favorites: snapshot.favorites.filter(f => this.enabled(f.agent)) };
+  }
+
   async snapshot(options: { fresh?: boolean } = {}): Promise<ModelCatalogSnapshot> {
-    const cached = this.store.get<ModelCatalogSnapshot>(CATALOG_KEY);
+    const cached = this.cached();
     if (cached && !options.fresh && this.now() - cached.at < CATALOG_TTL_MS) return cached;
     this.refreshing ??= this.refresh(cached).finally(() => { this.refreshing = undefined; });
     return this.refreshing;
@@ -71,7 +84,7 @@ export class ModelCatalog {
 
   /** The last known list without asking anyone; for renders that must not wait on the network. */
   peek(): ModelCatalogSnapshot {
-    return this.store.get<ModelCatalogSnapshot>(CATALOG_KEY) ?? this.gatewaySnapshot([], 0);
+    return this.cached() ?? this.gatewaySnapshot([], 0);
   }
 
   /**
@@ -96,7 +109,7 @@ export class ModelCatalog {
   }
 
   agent(snapshot: ModelCatalogSnapshot, agent: string): AgentCatalog | undefined {
-    return snapshot.agents.find((entry) => entry.agent === agent);
+    return this.enabled(agent) ? snapshot.agents.find((entry) => entry.agent === agent) : undefined;
   }
 
   /** The effort a model runs at when none is chosen: the configured one for a configured provider, else Conductor's. */
@@ -129,7 +142,7 @@ export class ModelCatalog {
     ]);
     let snapshot: ModelCatalogSnapshot;
     if (live) {
-      snapshot = { source: "conductor", at: this.now(), agents: agentsFrom(live), favorites: [] };
+      snapshot = { source: "conductor", at: this.now(), agents: agentsFrom(live).filter(a => this.enabled(a.agent)), favorites: [] };
       snapshot.favorites = favoritesFrom(snapshot, favorites ?? cached?.favorites ?? [], this);
     } else if (cached?.source === "conductor") {
       // Conductor's last answer beats the static list, even late. It refreshes again on the next look.

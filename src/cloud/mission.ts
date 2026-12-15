@@ -7,7 +7,7 @@ import { MISSION_WIDGET_HTML, encodeWidgetState, type WidgetItem, type WidgetSta
 import { Doc, age, clipText, statusWord } from "./mission-render.js";
 import { anchorMethod, cardJob, enqueueAnchored, enqueueCard, enqueueCardEdit, type Button, type Card, type Keyboard } from "./rich.js";
 import { enqueueStatus, enqueueTelegram, enqueueText, telegramFeatureAvailable, type TelegramCall } from "./telegram.js";
-import { activitySince, recordActivity, type ActivityEntry } from "./activity.js";
+import { activitySince, activityTotals, recordActivity, type ActivityKind } from "./activity.js";
 import { providerLabel, sameProvider, supportedAgent } from "./models.js";
 import { adoptWorkspace } from "./sync.js";
 import type { Intent } from "./intents.js";
@@ -42,7 +42,7 @@ export type MissionAction =
   | { k: "decision"; d: number }
   | { k: "answer"; d: number; o: number }
   | { k: "latest"; w: string }
-  | { k: "threads"; w: string; arc?: boolean }
+  | { k: "threads"; w: string; arc?: boolean; pg?: number }
   | { k: "thread"; w: string; s: string; op: "select" | "archive" | "reopen"; go?: boolean }
   | { k: "new"; p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }
   | { k: "life"; w: string; op: Lifecycle; s?: string; go?: boolean; prompt?: string; cancelTurnKey?: string; cancelNativeId?: string | null }
@@ -322,7 +322,7 @@ export class MissionControl {
       case "decision": return this.decision(ctx, action.d);
       case "answer": return this.answerDecision(ctx, action.d, action.o);
       case "latest": return this.latest(ctx, action.w);
-      case "threads": return this.threads(ctx, action.w, !!action.arc);
+      case "threads": return this.threads(ctx, action.w, !!action.arc, action.pg);
       case "thread": return this.thread(ctx, action);
       case "new": return this.wizard(ctx, action);
       case "life": return this.lifecycle(ctx, action);
@@ -499,24 +499,24 @@ export class MissionControl {
     const now = this.now();
     const surface = this.surface(ctx);
     const visible = new Map(this.cloudWorkspaces(ctx, true).map((ws) => [ws.id, ws]));
-    const entries = activitySince(this.store, now - hours * 3600_000, { workspaceIds: [...visible.keys()], limit: 1000 });
+    const since = now - hours * 3600_000;
+    const workspaceIds = [...visible.keys()];
+    const entries = activityTotals(this.store, since, workspaceIds);
     const doc = new Doc().title("Activity", `last ${hoursLabel(hours)}`);
-    const count = (kinds: ActivityEntry["kind"][]) => entries.filter((entry) => kinds.includes(entry.kind)).length;
+    const count = (kinds: ActivityKind[]) => entries.reduce((sum, entry) => sum + (kinds.includes(entry.kind) ? entry.total : 0), 0);
     const totals = [[count(["finished"]), "finished"], [count(["failed"]), "failed"], [count(["started"]), "started"],
       [count(["sent", "resumed", "recovered"]), "follow-ups"], [count(["canceled", "stopped"]), "stopped"]] as const;
     const said = totals.filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`);
     doc.p(said.length ? said.join(" · ") : "Nothing happened in this window.");
-    const byWorkspace = new Map<string, ActivityEntry[]>();
+    const byWorkspace = new Map<string, typeof entries>();
     for (const entry of entries) byWorkspace.set(entry.workspaceId, [...(byWorkspace.get(entry.workspaceId) ?? []), entry]);
     const rows = [...byWorkspace.entries()].sort((a, b) => b[1][0].at - a[1][0].at).slice(0, 12).map(([id, list]) => {
       const ws = visible.get(id)!;
-      const kinds = new Map<string, number>();
-      for (const entry of list) kinds.set(entry.kind, (kinds.get(entry.kind) ?? 0) + 1);
-      const summary = [...kinds.entries()].map(([kind, n]) => n > 1 ? `${n} ${kind}` : kind).join(", ");
+      const summary = list.map(({ kind, total }) => total > 1 ? `${total} ${kind}` : kind).join(", ");
       return [ws.conductorWorkspaceName ?? ws.name, summary, `${age(list[0].at, now)} ago`];
     });
     doc.table(["Workspace", "What happened", "Last"], rows);
-    const failures = entries.filter((entry) => entry.kind === "failed" && entry.detail).slice(0, 5)
+    const failures = activitySince(this.store, since, { workspaceIds, kind: "failed", limit: 5 }).filter(entry => entry.detail)
       .map((entry) => `${visible.get(entry.workspaceId)?.name ?? "workspace"}: ${clipText(entry.detail, 160)}`);
     doc.details("Failures", failures);
     // What each workspace last said in the window: the summary in the agents' own words.
@@ -745,7 +745,7 @@ export class MissionControl {
     this.draw(ctx, surface, { ...card, keyboard: [[this.button(ctx, surface.cardId, "Open workspace", { k: "card", w: ws.id })]] });
   }
 
-  private async threads(ctx: MissionContext, trackedId: string, archived: boolean): Promise<void> {
+  private async threads(ctx: MissionContext, trackedId: string, archived: boolean, requestedPage = 0): Promise<void> {
     const surface = this.surface(ctx);
     const ws = this.workspace(ctx, trackedId);
     const binding = ws ? this.store.binding(ws.id) : undefined;
@@ -758,13 +758,22 @@ export class MissionControl {
     const b = (text: string, action: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) =>
       this.button(ctx, surface.cardId, text, action, { ...options, workspaceId: ws.id });
     const keyboard: Keyboard = [];
-    for (const session of sessions.slice(0, 8)) {
+    const pages = Math.ceil(sessions.length / PAGE);
+    const page = Math.max(0, Math.min(requestedPage, pages - 1));
+    for (const session of sessions.slice(page * PAGE, (page + 1) * PAGE)) {
       const label = threadLabel(session.name, session.model ?? session.resolvedModel);
       doc.li(session.id === selected ? "● " : "", { b: label });
       keyboard.push(archived
         ? [b(`Reopen · ${clipText(label, 30)}`, { k: "thread", w: ws.id, s: session.id, op: "reopen" }, { mutation: true })]
         : [b(`${session.id === selected ? "● " : ""}${clipText(label, 30)}`, { k: "thread", w: ws.id, s: session.id, op: "select" }, { mutation: true }),
           b("Archive", { k: "thread", w: ws.id, s: session.id, op: "archive" })]);
+    }
+    const nav: Button[] = [];
+    if (page > 0) nav.push(b("‹ Prev", { k: "threads", w: ws.id, arc: archived, pg: page - 1 }));
+    if (page + 1 < pages) nav.push(b("Next ›", { k: "threads", w: ws.id, arc: archived, pg: page + 1 }));
+    if (nav.length) {
+      doc.p({ m: `Page ${page + 1} of ${pages}` });
+      keyboard.push(nav);
     }
     if (!sessions.length) doc.p({ m: archived ? "No archived threads." : "No open threads." });
     keyboard.push([b("+ New agent", { k: "new", w: ws.id }, { style: "primary" }), archived ? b("Open threads", { k: "threads", w: ws.id }) : b("Archived", { k: "threads", w: ws.id, arc: true })]);

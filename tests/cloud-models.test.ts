@@ -140,3 +140,21 @@ test("without MCP the catalog serves Conductor's last list, then the configured 
     DEFAULT_PROVIDERS.map((provider) => `${provider.agent}:${provider.model}`), "exactly the configured providers, in order");
   assert.equal(catalog.validate(fallback, { agent: "claude", model: "haiku-4-5" }).ok, false);
 }));
+
+test("disabled providers disappear from live, cached, and stale choices, including favorites", () => withStore(async store => {
+  const { mcp, api } = fakes({ listModels: async () => LIVE }, {
+    listFavoriteModels: async () => [{ agent: "codex", model: "gpt-6.2-sol", effort: "high" }],
+  });
+  const original = await new ModelCatalog(store, new ConductorReads(api, mcp), DEFAULT_PROVIDERS).snapshot();
+  assert.equal(original.favorites.length, 1);
+  const providers = DEFAULT_PROVIDERS.filter(p => p.agent === "claude");
+  const restricted = new ModelCatalog(store, new ConductorReads(api, mcp), providers);
+  const offline = new ModelCatalog(store, new ConductorReads(api, null), providers);
+  for (const snapshot of [restricted.peek(), await restricted.snapshot(), await offline.snapshot({ fresh: true }),
+    await restricted.snapshot({ fresh: true })]) {
+    assert.deepEqual(snapshot.agents.map(a => a.agent), ["claude"]);
+    assert.deepEqual(snapshot.favorites, []);
+    assert.ok(restricted.choices(snapshot).every(p => p.agent === "claude"));
+  }
+  assert.equal(restricted.validate(original, original.favorites[0]).ok, false);
+}));

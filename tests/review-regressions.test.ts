@@ -873,3 +873,39 @@ test("canceling a guided launch redraws the original live controls immediately",
   await f.press(card, f.button(picker, /codex/));
   assert.equal(f.commands.mission.wizardPending(GROUP, f.topic(ws)), false);
 }));
+
+test("busy activity windows retain completions and respect visible chats before applying limits", () => fixture(async f => {
+  const ws = await f.launch();
+  const now = Date.now();
+  recordActivity(f.store, { key: "done", workspaceId: ws, kind: "finished", at: now - 5000 });
+  f.store.db.transaction(() => {
+    for (let i = 0; i < 1100; i++) {
+      recordActivity(f.store, { key: `sent-${i}`, workspaceId: ws, kind: "sent", at: now - 2000 });
+      recordActivity(f.store, { key: `other-${i}`, workspaceId: "other", kind: "failed", at: now - 1000 });
+    }
+  })();
+  updateWorkspaceStatus(ws, "done");
+  assert.equal(buildSnapshot(f.store, [GROUP]).counts.done, 1);
+  const summary = text(f.job(`update:${await f.say("/activity")}:card`));
+  assert.match(summary, /1 finished/);
+  assert.match(summary, /1100 follow-ups/);
+  assert.doesNotMatch(summary, /failed/);
+}));
+
+test("thread controls page through open and archived threads and reopen older ones", () => fixture(async f => {
+  const ws = await f.launch();
+  for (let i = 2; i <= 20; i++) f.sessions.push({ id: `s${i}`, name: `Agent ${i}`, model: "gpt-6.1-sol",
+    archivedAt: i > 10 ? new Date().toISOString() : null });
+  const card = `update:${await f.say("/status", { message_thread_id: f.topic(ws) })}:card`;
+  await f.deliver();
+  await f.press(card, f.button(f.job(card), /^Threads$/));
+  const latest = () => f.latest(j => j.statusOf === card).job;
+  const press = async (label: RegExp) => { await f.deliver(); await f.press(card, f.button(latest(), label)); };
+  await press(/Next/);
+  assert.ok(f.button(latest(), /Agent 10/));
+  await press(/Prev/);
+  await press(/^Archived$/);
+  await press(/Next/);
+  await press(/Reopen.*Agent 20/);
+  assert.ok(f.mutations.some(([op, id]) => op === "unarchiveSession" && id === "s20"));
+}));

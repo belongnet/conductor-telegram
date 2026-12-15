@@ -40,12 +40,22 @@ export function recordActivity(store: GatewayStore, input: { key: string; worksp
     .run(input.key, input.at ?? Date.now(), input.workspaceId, input.sessionId ?? null, input.kind, input.detail ? input.detail.slice(0, 300) : null);
 }
 
-export function activitySince(store: GatewayStore, since: number, options: { workspaceIds?: string[]; limit?: number } = {}): ActivityEntry[] {
-  const rows = store.db.prepare("SELECT id,at,workspace_id,session_id,kind,detail FROM gateway_activity WHERE at>=? ORDER BY at DESC, id DESC LIMIT ?")
-    .all(since, Math.max(1, Math.min(options.limit ?? 500, 2000))) as Array<{ id: number; at: number; workspace_id: string; session_id: string | null; kind: ActivityKind; detail: string | null }>;
-  const allowed = options.workspaceIds ? new Set(options.workspaceIds) : undefined;
-  return rows.filter((row) => !allowed || allowed.has(row.workspace_id))
-    .map((row) => ({ id: row.id, at: row.at, workspaceId: row.workspace_id, sessionId: row.session_id, kind: row.kind, detail: row.detail }));
+/** Filter in SQLite so traffic from other chats can never crowd out the owner's results. */
+export function activitySince(store: GatewayStore, since: number,
+  options: { workspaceIds?: string[]; kind?: ActivityKind; limit?: number } = {}): ActivityEntry[] {
+  const ids = options.workspaceIds ? JSON.stringify(options.workspaceIds) : null;
+  return store.db.prepare(`SELECT id,at,workspace_id AS workspaceId,session_id AS sessionId,kind,detail FROM gateway_activity
+    WHERE at>=? AND (? IS NULL OR workspace_id IN (SELECT value FROM json_each(?))) AND (? IS NULL OR kind=?)
+    ORDER BY at DESC, id DESC LIMIT ?`)
+    .all(since, ids, ids, options.kind ?? null, options.kind ?? null, Math.max(1, Math.min(options.limit ?? 500, 2000))) as ActivityEntry[];
+}
+
+/** One row per workspace and event kind, regardless of how many turns ran during the window. */
+export function activityTotals(store: GatewayStore, since: number, workspaceIds: string[], kind?: ActivityKind) {
+  return store.db.prepare(`SELECT workspace_id AS workspaceId, kind, count(*) AS total, max(at) AS at FROM gateway_activity
+    WHERE at>=? AND workspace_id IN (SELECT value FROM json_each(?)) AND (? IS NULL OR kind=?)
+    GROUP BY workspace_id,kind ORDER BY at DESC`)
+    .all(since, JSON.stringify(workspaceIds), kind ?? null, kind ?? null) as Array<{ workspaceId: string; kind: ActivityKind; total: number; at: number }>;
 }
 
 /** The latest entry of the given kinds for one workspace. */

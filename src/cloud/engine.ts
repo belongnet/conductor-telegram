@@ -542,6 +542,7 @@ export class CloudEngine {
         if (sessions.length !== 1) throw new Error("Workspace creation has ambiguous sessions; operator attention required");
         created = { workspaceId: candidates[0].id, sessionId: sessions[0].id, deepLink: candidates[0].deepLink };
       } else {
+        if (!this.providers.some(p => p.agent === provider.agent)) throw new TerminalError("That provider is disabled. Choose an enabled model with /new.");
         const credential = this.bridge.issueCredential(ws.id);
         this.store.set(`bridge-token:${ws.id}`, credential);
         this.store.set(`create-attempt:${row.id}`, true);
@@ -935,6 +936,7 @@ export class CloudEngine {
         sessionId = matches[0].id;
       } else {
         if (this.stopped(row, action) || this.deferSubmission(row, action)) return;
+        if (!this.providers.some(p => p.agent === provider.agent)) throw new TerminalError("That provider is disabled. Choose an enabled model with /new.");
         this.store.set(`session-attempt:${row.id}`, true);
         try {
           const created = await this.api.createSession({ workspaceId: binding.workspaceId, name,

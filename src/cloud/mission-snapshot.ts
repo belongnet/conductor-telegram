@@ -1,6 +1,6 @@
 import { getAllWorkspacesForChat, getPendingDecisionsForChat, getWorkspace } from "../store/queries.js";
 import type { Decision, Workspace } from "../types/index.js";
-import { activitySince, lastActivity } from "./activity.js";
+import { activityTotals, lastActivity } from "./activity.js";
 import type { GatewayStore } from "./store.js";
 
 /** What the dashboard knows about one workspace, read from local state only: rendering never waits on the network. */
@@ -141,11 +141,8 @@ export function buildSnapshot(store: GatewayStore, chats: string[], now = Date.n
   attention.sort((a, b) => Number(b.kind === "decision") - Number(a.kind === "decision") || b.at - a.at);
   const running = [...items.values()].filter((item) => (item.status === "running" || item.status === "starting") && !failedIds.has(item.trackedId))
     .sort((a, b) => (b.pulseAt ?? b.since ?? 0) - (a.pulseAt ?? a.since ?? 0));
-  // activitySince is newest first. The first finish for a workspace is the one Done today should show.
-  const finished = new Map<string, number>();
-  for (const entry of activitySince(store, now - DONE_WINDOW_MS, { workspaceIds: [...ids] })) {
-    if (entry.kind === "finished" && !finished.has(entry.workspaceId)) finished.set(entry.workspaceId, entry.at);
-  }
+  const finished = new Map(activityTotals(store, now - DONE_WINDOW_MS, [...ids], "finished")
+    .map(entry => [entry.workspaceId, entry.at]));
   const done = [...items.values()].filter((item) => item.status === "done" && finished.has(item.trackedId))
     .sort((a, b) => (finished.get(b.trackedId) ?? 0) - (finished.get(a.trackedId) ?? 0))
     .map((item) => ({ ...item, since: finished.get(item.trackedId) }));
