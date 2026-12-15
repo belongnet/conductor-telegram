@@ -2,7 +2,7 @@
 
 All notable changes to conductor-telegram are documented here.
 
-## [1.0.0] - 2026-12-14
+## [1.0.0] - 2026-12-15
 
 ### Added
 - Mission Control for the cloud-only gateway. `/home`, and `/start` in the bot's private chat, shows Running, Need you and Done today counters, what needs the owner (open questions, failures and blocked work) and a table of running agents with their model, elapsed time and latest progress. A counter filters the view and a second tap clears the filter; buttons open New task, Workspaces, Inbox and Activity. In a private chat home is a live Telegram widget, answered within Telegram's 15-second window; in groups, or without widgets, it is a rich card with buttons. An open view refreshes in place at most every 15 seconds, only when what it shows has changed, for six hours after it was last used. A card deleted in Telegram stays deleted: its refresh stops, and `/home` draws a new one. A pending question is answered in two taps from home. Home in the bot's private chat covers the work of every chat the gateway serves; in a group it covers only that group's work.
@@ -21,6 +21,12 @@ All notable changes to conductor-telegram are documented here.
 - Conductor's router may answer "manage" for an ambiguous untargeted request without files, when plain-language requests are on. Mission Control then opens the view or asks before any change, and an unusable answer is declined like an unclear one.
 - In the bot's private chat, `/decisions` also lists questions asked in the synced group, and `/answer` answers them.
 - The Conductor API client adds sleep, unarchive for workspaces and sessions, previews, sections, favorite models, attachments, and the creator, state and since filters for listing workspaces.
+
+### Fixed
+- Sleep waits for submissions already in flight, suppresses older pending work and preserves later messages. A retried cancellation checks the original turn. Old thread choices expire when a workspace stops or is archived.
+- Linking a workspace records native completions without starting recovery for app-created work. A manually linked group topic accepts messages immediately.
+- Choosing or canceling a launch or confirmation retires its other buttons. Canceling a guided launch restores the live workspace card. Model lists respect the enabled providers, even during an outage.
+- Activity and Done today count busy workspaces correctly. Thread controls page through both open and archived threads. Private-topic widgets, synced-group decisions, long questions and fallback cards retain their context.
 
 ### Security
 - Mission Control buttons carry an opaque id, `ix:` plus 12 random characters; the action, owner, chat, card, expiry and single use are kept in the gateway database. A stale, foreign, expired or reused button is refused with fixed wording. Buttons that only open views expire after seven days and buttons that change something after 30 minutes. A change applies once, even when pressed twice or retried after an outage; Review starts work, so it counts as a change. A change refused because of the work's state, such as Cancel turn with nothing running, leaves its button usable.

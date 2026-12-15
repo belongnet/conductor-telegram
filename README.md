@@ -110,7 +110,7 @@ In cloud-only mode, Telegram is the mobile control surface for Conductor: one pl
 
 **Workspace cards.** In a workspace's topic, `/status` shows its control card: state, model and effort, latest progress, any open question, and its pull request. Its buttons are Preview, Latest reply, Threads, New agent, Review, More (sleep or wake, archive, sections, files, and a copyable Conductor link), Cancel turn, and Stop all. A topic opened for new work gets a card that keeps itself current, silently, at most every 30 seconds. Elsewhere, the same card leads back home and into the topic.
 
-**Guided launch.** `/new` (or **+ New task**) asks for a project, then a model, with your Conductor favorites first, then optional effort and fast mode; the next message you send is the task. **New agent** on a workspace card does the same for a new thread in that workspace. A choice applies to that one workspace or thread and never changes the configured default or the recovery order.
+**Guided launch.** `/new` (or **+ New task**) asks for a project, then a model, with your Conductor favorites first, then optional effort and fast mode; the next message you send is the task. **New agent** on a workspace card does the same for a new thread in that workspace. The picker and saved favorites follow `TELEGRAM_CLOUD_PROVIDERS`, including when the live catalog is offline. A choice applies to one workspace or thread and leaves the configured default and recovery order unchanged. Starting another picker in the same topic retires the old choices. Cancel returns a live workspace card to its controls.
 
 **Plain language and voice.** Short, whole requests about your work are understood without a command, typed or spoken:
 
@@ -174,7 +174,7 @@ In cloud-only mode, `/help` and Telegram's command menu are generated from one [
 | `/cancel` | `/cancel` | Cancel the current turn only; other agents keep running. A reply to one agent's message cancels only that agent. Conductor drops messages queued behind the turn, and the bot says so, so they can be sent again |
 | `/stop` | `/stop` | Stop every agent in the workspace |
 | `/resume` | `/resume [instructions]` | Explicitly continue stopped or sleeping work; old queued work is never replayed |
-| `/sleep` | `/sleep` | Put the workspace to sleep; the next message wakes it |
+| `/sleep` | `/sleep` | Wait for submissions already underway, discard older pending sends and sleep. A later message wakes the workspace |
 | `/archive` | `/archive` | Archive the workspace and close its topic |
 | `/restore` | `/restore [workspace]` | Bring an archived workspace back |
 | `/preview` | `/preview [port\|off]` | Show, share, change, or remove the workspace preview |
@@ -193,6 +193,8 @@ Ways to target work from Telegram:
 Conductor 0.72+ threads are mirrored into the same Telegram workspace topic. When a workspace has multiple visible Conductor sessions, forwarded messages include a `🧵` thread label. Use `/threads` in the topic to choose the thread for Telegram replies or `/threads new <prompt>` to start a new one. In cloud-only mode, the picker shows each thread's model, and so does the label on each forwarded reply, such as `Recovery · gpt-6-astra`; Telegram's selection is separate from the tab open in the Conductor app. A workspace started from Telegram in cloud-only mode opens its topic under the task's first line, then takes the title Conductor gives its first thread, in Conductor and in the topic. `/rename` overrides it.
 
 In cloud-only mode, the bot can also discover Cloud workspaces created in Conductor or through another integration and attach each one to a Telegram forum topic. Set `TELEGRAM_CLOUD_SYNC_CHAT_ID` to the forum group ID. Existing transcript history is not replayed; the topic receives a connection note, the latest visible reply, and then new activity. Replies preserve the exact Conductor session and model. See the [Cloud workspace sync specification](docs/cloud-workspace-sync.md) for behavior, setup, migration, and the planned guided onboarding flow.
+
+The gateway observes work started in Conductor and records its outcome. A failure in that work cannot trigger a replacement agent. Sending a task from Telegram enables recovery for that turn. The Threads card pages through open and archived sessions.
 
 For synced workspaces, the first ambiguous topic message is saved with its attachments until you choose a thread. That choice becomes the Telegram default; a workspace with one visible thread sends directly. Queued messages and media keep their chosen session through preparation, retries, and later `/threads` changes. The send receipt names the actual thread and model and includes a Conductor link. Once delivered, replies to your original Telegram message, including `/threads new <prompt>`, return to that same thread.
 
