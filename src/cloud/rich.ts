@@ -1,4 +1,4 @@
-import { escHtml, markdownToTelegramChunks } from "../bot/format.js";
+import { escHtml, markdownToTelegramChunks, TELEGRAM_MAX_TEXT, truncateHtml } from "../bot/format.js";
 import type { GatewayStore } from "./store.js";
 import { enqueueTelegram, telegramFeatureAvailable, type TelegramJob } from "./telegram.js";
 
@@ -38,13 +38,23 @@ export interface CardOptions {
 
 const RICH_TEXT_LIMIT = 30_000;
 
+/** Characters the owner reads. Telegram's 4096 limit is applied after entities are parsed, not to the markup. */
+function visibleTextLength(html: string): number {
+  return html.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, "\"").length;
+}
+
 export function cardHtml(card: Card): string {
-  if (card.html) return card.html;
-  const chunks = markdownToTelegramChunks(card.markdown);
-  const first = chunks[0] ?? escHtml(card.markdown);
-  // Telegram counts the text the owner reads, not the markup. The first chunk always fits and closes every tag it
-  // opens, so a long card is cut there rather than through a tag or an entity.
-  return chunks.length > 1 ? `${first}\n…` : first;
+  const fromMarkdown = (): string => {
+    const chunks = markdownToTelegramChunks(card.markdown);
+    const first = chunks[0] ?? escHtml(card.markdown);
+    // Telegram counts the text the owner reads, not the markup. The first chunk always fits and closes every tag it
+    // opens, so a long card is cut there rather than through a tag or an entity.
+    return chunks.length > 1 ? `${first}\n…` : first;
+  };
+  if (!card.html) return fromMarkdown();
+  if (visibleTextLength(card.html) <= TELEGRAM_MAX_TEXT) return card.html;
+  const shortened = fromMarkdown();
+  return visibleTextLength(shortened) <= TELEGRAM_MAX_TEXT ? shortened : truncateHtml(card.html, TELEGRAM_MAX_TEXT);
 }
 
 function markup(keyboard: Keyboard | undefined): Record<string, unknown> {

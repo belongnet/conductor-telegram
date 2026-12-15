@@ -3389,15 +3389,20 @@ export function getPendingDecision(
 
 export function getPendingDecisionsForChat(
   chatId: string,
-  limit = 20
+  limit = 20,
+  options: { liveOnly?: boolean } = {}
 ): Decision[] {
   const db = getDb();
+  // Terminal workspaces are excluded in SQL so their questions cannot fill the limit and hide a live one.
+  const live = options.liveOnly
+    ? " AND w.archived_at IS NULL AND w.status NOT IN ('done','stopped','failed','archived')"
+    : "";
   const rows = db
     .prepare(
       `SELECT d.*
        FROM decisions d
        JOIN workspaces w ON w.id = d.workspace_id
-       WHERE w.telegram_chat_id = ? AND d.answer IS NULL
+       WHERE w.telegram_chat_id = ? AND d.answer IS NULL${live}
        ORDER BY d.id DESC
        LIMIT ?`
     )

@@ -67,7 +67,9 @@ export class Doc {
   }
 
   quote(text: string): this {
-    const lines = String(text).split(/\r?\n/).slice(0, 12);
+    const all = String(text).split(/\r?\n/);
+    // A long question often states the ask on its last line. Keep that line when the context is trimmed.
+    const lines = all.length <= 12 ? all : [...all.slice(0, 10), "…", all[all.length - 1]];
     return this.block(lines.map((line) => `> ${mdEsc(line)}`).join("\n"), `<blockquote>${escHtml(lines.join("\n"))}</blockquote>`);
   }
 

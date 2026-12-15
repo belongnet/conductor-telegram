@@ -47,11 +47,24 @@ const DONE_WINDOW_MS = 24 * 3600_000;
 const BLOCKED_WINDOW_MS = 3 * 24 * 3600_000;
 const TERMINAL = new Set(["done", "stopped", "failed", "archived"]);
 
-interface SessionStateLike { agent?: string; model?: string; effort?: string; fastMode?: boolean; sentAt?: number; terminal?: boolean }
+interface SessionStateLike { agent?: string; model?: string; effort?: string; fastMode?: boolean; sentAt?: number; terminal?: boolean; stopped?: boolean; seenWorking?: boolean }
+
+/** The thread the dashboard should describe: a turn that is still running, not an idle thread that happens to be selected. */
+function describedSession(store: GatewayStore, trackedId: string, selectedId?: string | null): SessionStateLike | undefined {
+  const selected = selectedId ? store.get<SessionStateLike>(`session:${selectedId}`) : undefined;
+  const rows = store.db.prepare("SELECT value FROM gateway_state WHERE key LIKE 'session:%' AND json_extract(value,'$.trackedId')=?")
+    .all(trackedId) as Array<{ value: string }>;
+  const working = rows.map((row) => JSON.parse(row.value) as SessionStateLike)
+    .filter((session) => session.seenWorking && !session.terminal && !session.stopped)
+    .sort((a, b) => (b.sentAt ?? 0) - (a.sentAt ?? 0));
+  // The selected thread speaks for the workspace while it is the one working. An idle selection yields to a sibling that is.
+  if (selected && !selected.terminal && !selected.stopped && (selected.seenWorking || !working.length)) return selected;
+  return working[0] ?? selected;
+}
 
 export function workItem(store: GatewayStore, ws: Workspace): WorkItem {
   const binding = store.binding(ws.id);
-  const session = binding?.sessionId ? store.get<SessionStateLike>(`session:${binding.sessionId}`) : undefined;
+  const session = describedSession(store, ws.id, binding?.sessionId);
   const pulse = store.get<{ at: number; text: string }>(`pulse:${ws.id}`);
   const started = lastActivity(store, ws.id, ["started", "sent", "resumed", "recovered"]);
   return {
@@ -82,7 +95,7 @@ export function openDecisions(chats: string[], limit = 50): Decision[] {
   const seen = new Set<number>();
   const out: Decision[] = [];
   for (const chat of chats) {
-    for (const decision of getPendingDecisionsForChat(chat, limit)) {
+    for (const decision of getPendingDecisionsForChat(chat, limit, { liveOnly: true })) {
       if (seen.has(decision.id)) continue;
       const ws = getWorkspace(decision.workspaceId);
       if (!ws || ws.archivedAt || TERMINAL.has(ws.status)) continue;
@@ -128,8 +141,11 @@ export function buildSnapshot(store: GatewayStore, chats: string[], now = Date.n
   attention.sort((a, b) => Number(b.kind === "decision") - Number(a.kind === "decision") || b.at - a.at);
   const running = [...items.values()].filter((item) => (item.status === "running" || item.status === "starting") && !failedIds.has(item.trackedId))
     .sort((a, b) => (b.pulseAt ?? b.since ?? 0) - (a.pulseAt ?? a.since ?? 0));
-  const finished = new Map(activitySince(store, now - DONE_WINDOW_MS, { workspaceIds: [...ids] })
-    .filter((entry) => entry.kind === "finished").map((entry) => [entry.workspaceId, entry.at]));
+  // activitySince is newest first. The first finish for a workspace is the one Done today should show.
+  const finished = new Map<string, number>();
+  for (const entry of activitySince(store, now - DONE_WINDOW_MS, { workspaceIds: [...ids] })) {
+    if (entry.kind === "finished" && !finished.has(entry.workspaceId)) finished.set(entry.workspaceId, entry.at);
+  }
   const done = [...items.values()].filter((item) => item.status === "done" && finished.has(item.trackedId))
     .sort((a, b) => (finished.get(b.trackedId) ?? 0) - (finished.get(a.trackedId) ?? 0))
     .map((item) => ({ ...item, since: finished.get(item.trackedId) }));

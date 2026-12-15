@@ -72,7 +72,7 @@ sec('NEEDS YOUR ATTENTION',S.a,'var(--w)','Nothing waiting for you');sec('RUNNIN
 if(S.d&&S.d.length)sec('DONE TODAY',S.d,'var(--g)','')}
 function ask(q){if(!W)return;if(busy){if(q!=='h')$('m').textContent='One moment…';return}busy=1;if(q!=='h')$('m').textContent='Sending…';
 W.request(q).then(a=>{busy=0;let o={};try{o=JSON.parse(a.result||'{}')}catch(e){}
-if(o.s)rd(JSON.stringify(o.s));if(o.l)L=o.l;if(o.q)Q=o.q;else if(q[0]==='o'||q[0]==='D')Q=null;$('m').textContent=o.e||o.ok||'';draw()},
+if(o.s)rd(JSON.stringify(o.s));if(o.l)L=o.l;else if(o.s)L=null;if(o.q)Q=o.q;else if(q[0]==='o'||q[0]==='D')Q=null;$('m').textContent=o.e||o.ok||'';draw()},
 e=>{busy=0;if(q!=='h')$('m').textContent=e.code==='RATE_LIMITED'?'Too fast. Try again in a moment.':e.code==='NOT_ALLOWED'?'Open the bot chat to use this.':'Not sent ('+e.code+')'})}
 function tap(q){if(W&&W.HapticFeedback)W.HapticFeedback.selectionChanged();ask(q)}
 [['n','+ New task','pr'],['ws','Workspaces'],['i','Decisions'],['a','Activity']].forEach(([q,t,c])=>{const b=el('button',c||'',esc(t));b.onclick=()=>tap(q);$('f').appendChild(b)});

@@ -164,9 +164,9 @@ export class MissionControl {
     const update = JSON.parse(row.payload);
     // What a widget request opens in the chat, after the widget was answered.
     if (update.open) {
-      const { action, chatId, userId, rowId } = update.open as { action: MissionAction; chatId: string; userId?: string; rowId: string };
+      const { action, chatId, userId, rowId, threadId } = update.open as { action: MissionAction; chatId: string; userId?: string; rowId: string; threadId?: number };
       if (!this.allowed(chatId, userId)) return;
-      const ctx: MissionContext = { chatId, userId, rowId, via: "widget" };
+      const ctx: MissionContext = { chatId, threadId, userId, rowId, via: "widget" };
       try { await this.run(action, ctx); }
       catch (error) {
         if (error instanceof ConductorApiError && error.retryable) throw error;
@@ -213,7 +213,8 @@ export class MissionControl {
     try {
       const reply = this.widgetAnswer(String(query.data ?? ""), { chatId: chatId!, userId, rowId: row.id, via: "widget" });
       answer = reply.answer;
-      if (reply.open) this.store.enqueue("interaction", `widget-open:${row.id}`, { open: { action: reply.open, chatId, userId, rowId: row.id } }, `${row.id}:open`, 0);
+      if (reply.open) this.store.enqueue("interaction", `widget-open:${row.id}`,
+        { open: { action: reply.open, chatId, userId, rowId: row.id, threadId: this.dashboardThread(chatId!, query.message_id) } }, `${row.id}:open`, 0);
     } catch (error) {
       this.store.set("mission-widget-error", { at: this.now(), message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
       answer = JSON.stringify({ e: "That did not work. Try again." });
@@ -352,6 +353,10 @@ export class MissionControl {
       this.store.set(`wizard-taken:${rowId}`, { ...wizard, at: this.now() });
       enqueueCardEdit(this.store, `${rowId}:wizard-taken`, wizard.cardId, chatId,
         new Doc().title("New task", "received").p("Your task is on its way. Its card follows below.").card(), { priority: 0 });
+      // The control card was showing the wizard. The task has been taken, so live updates of the workspace resume.
+      const tracked = this.store.get<string>(`control-anchor:${wizard.cardId}`);
+      const live = tracked ? this.store.get<{ anchorId: string; view: string; sig: string; pushedAt: number }>(`control-card:${tracked}`) : undefined;
+      if (tracked && live) this.store.set(`control-card:${tracked}`, { ...live, view: "card" });
     })();
     return wizard;
   }
@@ -805,8 +810,10 @@ export class MissionControl {
   }
 
   private async wizard(ctx: MissionContext, action: { p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }): Promise<void> {
+    // Only the last step, which asks for the task, leaves a launch armed. Change model and Back must not.
+    this.store.clear(wizardKey(ctx.chatId, ctx.threadId));
     const surface = this.surface(ctx);
-    const b = (text: string, next: MissionAction, options: { style?: Button["style"] } = {}) => this.button(ctx, surface.cardId, text, next, options);
+    const b = (text: string, next: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) => this.button(ctx, surface.cardId, text, next, options);
     const ws = action.w ? this.workspace(ctx, action.w) : undefined;
     if (action.w && (!ws || !this.store.binding(ws.id))) { this.gone(ctx, surface); return; }
     const projects = await this.engine.catalog.projects();
@@ -843,7 +850,7 @@ export class MissionControl {
       const keyboard: Keyboard = shown.map((choice) => {
         const provider: Provider = { agent: choice.agent, model: choice.model, effort: choice.effort, ...(choice.fastMode ? { fastMode: true } : {}) };
         const tag = choice.favorite ? "★ " : sameProvider(provider, catalog.primary) ? "● " : "";
-        return [b(`${tag}${providerLabel(provider)}`, { k: "new", p: project?.id, w: ws?.id, m: provider })];
+        return [b(`${tag}${providerLabel(provider)}`, { k: "new", p: project?.id, w: ws?.id, m: provider }, { mutation: true })];
       });
       const nav: Button[] = [];
       if (page > 0) nav.push(b("‹ Prev", { k: "new", p: project?.id, w: ws?.id, ag: action.ag, pg: page - 1 }));
@@ -864,7 +871,7 @@ export class MissionControl {
     // Step 2b: effort, when asked for.
     if (action.step === "effort" && agent?.efforts.length) {
       doc.p(`How hard should ${provider.model} think?`);
-      const keyboard = pairs(agent.efforts.map((effort) => b(`${effort === provider.effort ? "● " : ""}${effort}`, { k: "new", p: project?.id, w: ws?.id, m: { ...provider, effort } })));
+      const keyboard = pairs(agent.efforts.map((effort) => b(`${effort === provider.effort ? "● " : ""}${effort}`, { k: "new", p: project?.id, w: ws?.id, m: { ...provider, effort } }, { mutation: true })));
       keyboard.push([b("← Back", { k: "new", p: project?.id, w: ws?.id, m: provider })]);
       this.draw(ctx, surface, doc.card(keyboard));
       return;
@@ -878,7 +885,7 @@ export class MissionControl {
     const keyboard: Keyboard = [];
     const tune: Button[] = [];
     if (provider.agent !== "cursor" && (agent?.efforts.length ?? 0) > 1) tune.push(b(`Effort: ${provider.effort}`, { k: "new", p: project?.id, w: ws?.id, m: provider, step: "effort" }));
-    if (agent?.fastModeModels.includes(provider.model)) tune.push(b(`Fast mode: ${provider.fastMode ? "on" : "off"}`, { k: "new", p: project?.id, w: ws?.id, m: { ...provider, fastMode: !provider.fastMode } }));
+    if (agent?.fastModeModels.includes(provider.model)) tune.push(b(`Fast mode: ${provider.fastMode ? "on" : "off"}`, { k: "new", p: project?.id, w: ws?.id, m: { ...provider, fastMode: !provider.fastMode } }, { mutation: true }));
     if (tune.length) keyboard.push(tune);
     keyboard.push([b("Change model", { k: "new", p: project?.id, w: ws?.id }), b("Cancel", { k: "abort" })]);
     this.draw(ctx, surface, doc.card(keyboard));
@@ -934,7 +941,13 @@ export class MissionControl {
     const statusId = this.acknowledge(ctx, acknowledgement, !!action.go);
     const id = `${ctx.rowId}:${action.op}`;
     if (action.op === "resume") {
-      const result = this.engine.resume(id, ws.id, { prompt: action.prompt, sessionId: action.s, statusId, telegramMessageId: ctx.telegramMessageId });
+      // Wake is offered when Conductor itself reports sleeping, even if this gateway did not put the workspace to sleep.
+      const locallyAsleep = !!this.store.get(`stop:${ws.id}`) || !!binding.stopped || !!this.store.get(`sleeping:${ws.id}`);
+      if (!locallyAsleep) {
+        const remote = await this.engine.reads.workspace(binding.workspaceId).catch(() => undefined);
+        if (remote?.state === "sleeping") this.store.set(`sleeping:${ws.id}`, this.now());
+      }
+      const result = this.engine.resume(id, ws.id, { prompt: action.prompt, sessionId: action.s, statusId, telegramMessageId: ctx.telegramMessageId, telegramChatId: ctx.chatId });
       const said = { queued: undefined, busy: "Still settling the last stop. Try again in a moment.",
         "not-stopped": `${name} is not stopped or sleeping. Send it a message to continue.`, archived: `${name} is archived. Restore it first.`,
         missing: "This workspace has no Conductor cloud session to resume." }[result];
@@ -1028,7 +1041,14 @@ export class MissionControl {
     let section = action.sec ? sections.find((s) => s.id === action.sec) : action.name ? sections.find((s) => s.name.trim().toLowerCase() === action.name!.trim().toLowerCase()) : undefined;
     const name = ws.conductorWorkspaceName ?? ws.name;
     if (!action.go) {
-      this.confirm(ctx, { k: "move", ...action, go: true }, section || action.sec === null
+      // A move into a section that already exists names that section. If it is gone by the time this is confirmed,
+      // the move stops; it does not create a replacement the owner never approved.
+      const confirmed: MissionAction = section
+        ? { k: "move", w: action.w, sec: section.id, go: true }
+        : action.sec === null
+          ? { k: "move", w: action.w, sec: null, go: true }
+          : { k: "move", w: action.w, name: action.name, go: true };
+      this.confirm(ctx, confirmed, section || action.sec === null
         ? `Move ${name} into ${section ? section.name : "no section"}?`
         : `Create the section ${action.name} and move ${name} into it?`);
       return;
@@ -1099,7 +1119,8 @@ export class MissionControl {
     const projects = await this.engine.catalog.projects(true);
     const candidates = projects.filter((p) => identity && repositoryRemoteIdentity(p.gitRemote) === identity && (!remote.projectId || remote.projectId === p.id));
     if (candidates.length !== 1) { this.refuse(ctx, "This workspace's repository does not match exactly one Conductor project, so it cannot be linked safely."); return; }
-    const chatId = this.access.ownerChatId;
+    // Follow it in the chat that asked, so a link tapped in the synced group does not land in the private chat.
+    const chatId = ctx.chatId;
     const trackedId = await adoptWorkspace(this.engine, remote, candidates[0], chatId, { synced: false,
       guidance: "Messages you send in its topic, or as replies to its messages, go to its selected thread. /threads chooses another.",
       topic: (id) => this.engine.openTopic(id) });
@@ -1138,6 +1159,23 @@ export class MissionControl {
   }
 
   // ── Widget ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * The topic the dashboard widget was sent in. Widget queries do not carry a topic, so a follow-up card would
+   * otherwise land in General. Only the widget that is still the live dashboard keeps its topic.
+   */
+  private dashboardThread(chatId: string, messageId: unknown): number | undefined {
+    const record = this.store.get<HomeRecord>(`home:${chatId}`);
+    if (!record?.threadId) return undefined;
+    if (messageId === undefined) return record.threadId;
+    const anchor = this.store.row(record.anchorId);
+    if (!anchor?.result) return record.threadId;
+    try {
+      const delivered = JSON.parse(anchor.result) as { message_id?: number };
+      if (delivered.message_id !== undefined && Number(delivered.message_id) !== Number(messageId)) return undefined;
+    } catch { /* The dashboard's topic is still the best place for what the widget opens. */ }
+    return record.threadId;
+  }
 
   /** The widget's answer, from what the gateway holds, and what it opens in the chat, if anything. */
   private widgetAnswer(data: string, ctx: MissionContext): { answer: string; open?: MissionAction } {
@@ -1322,7 +1360,7 @@ export class MissionControl {
   }
 
   private async threadStates(workspaceId: string): Promise<Array<{ id: string; label: string; working: boolean }>> {
-    const sessions = (await this.engine.reads.sessions(workspaceId)).filter((session) => !session.archivedAt).slice(0, 8);
+    const sessions = (await this.engine.reads.sessions(workspaceId)).filter((session) => !session.archivedAt);
     return Promise.all(sessions.map(async (session) => ({
       id: session.id,
       label: threadLabel(session.name, session.model ?? session.resolvedModel),

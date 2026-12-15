@@ -212,7 +212,7 @@ export class CloudCommands {
         reply(decision.answeredAt ? "This question was already answered." : `Answer recorded: ${choice}`); return;
       }
       if (data.startsWith("thread:")) {
-        const selection = this.store.get<{ trackedId: string; sessionId: string; pendingActionId?: string }>(data);
+        const selection = this.store.get<{ trackedId: string; sessionId: string; pendingActionId?: string; generation?: number }>(data);
         const binding = selection && this.store.binding(selection.trackedId);
         if (!selection || !binding || getWorkspace(selection.trackedId)?.telegramChatId !== chatId) return;
         const pending = selection.pendingActionId ? this.store.row(selection.pendingActionId) : undefined;
@@ -224,6 +224,10 @@ export class CloudCommands {
         }
         if (this.store.get(`stop:${selection.trackedId}`) || getWorkspace(selection.trackedId)?.archivedAt) {
           reply("This workspace was stopped. The saved message was not sent."); return;
+        }
+        // Stop bumps the generation. Resume clears the fence, but the saved prompt stays obsolete.
+        if (selection.pendingActionId && (selection.generation ?? 0) !== (this.store.get<number>(`choice-generation:${selection.trackedId}`) ?? 0)) {
+          reply("This saved message is no longer available. Send it again or use /threads."); return;
         }
         const status = await this.engine.api.getSessionStatus(selection.sessionId);
         if (status.workspaceId !== binding.workspaceId) throw new Error("Selected thread belongs to another workspace");
@@ -285,7 +289,7 @@ export class CloudCommands {
       // work rather than starting new work or being refused.
       if (!late.joined) { reply("This file arrived after the rest of its album was handled. Send it again on its own."); return; }
       const action: CloudAction = { type: "send", trackedId: late.joined.trackedId, sessionId: late.joined.sessionId, prompt: raw, statusId,
-        telegramMessageId: String(msg.message_id) };
+        telegramMessageId: String(msg.message_id), telegramChatId: chatId };
       linkTelegramMessage(chatId, String(msg.message_id), late.joined.trackedId, late.joined.sessionId);
       this.enqueueTurn(reply, "Added to the same task.", `${row.id}:action`, action, media ? { ...media, chatId, threadId } : undefined, row.id);
       return;
@@ -395,7 +399,8 @@ export class CloudCommands {
     if (answerId) {
       const decision = getDecision(answerId);
       const asked = decision ? getWorkspace(decision.workspaceId)?.telegramChatId : undefined;
-      if (decision && asked && (asked === chatId || (command === "answer" && visible.includes(asked)))) {
+      // A reply to the question card counts wherever that workspace is visible, including a private reply to a group question.
+      if (decision && asked && (asked === chatId || visible.includes(asked))) {
         const answer = command === "answer" ? args.replace(/^\d+\s*/, "") : raw;
         if (media && !decision.answeredAt) {
           this.store.enqueue("media", `${chatId}:${threadId ?? 0}`, { ...media, chatId, threadId, decisionId: answerId,
@@ -440,7 +445,7 @@ export class CloudCommands {
       if (!binding) { reply("This is historical local work. Start a cloud task with /run first."); return; }
       if (/^archived$/i.test(args)) { await this.mission.run({ k: "threads", w: target.id, arc: true }, mission()); return; }
       if (args.startsWith("new ") || (args === "new" && media)) {
-        const action: CloudAction = { type: "thread", trackedId: target.id, prompt: args.slice(4), statusId, telegramMessageId: String(msg.message_id) };
+        const action: CloudAction = { type: "thread", trackedId: target.id, prompt: args.slice(4), statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId };
         this.enqueueTurn(reply, "New thread queued.", `${row.id}:thread`, action,
           media ? {...media, chatId, threadId} : undefined, row.id); return;
       }
@@ -460,7 +465,7 @@ export class CloudCommands {
       const type = SHORTCUTS.has(command!) ? "send" : command as CloudAction["type"];
       const prompt = SHORTCUTS.has(command!) ? `Use /${command === "skill" ? args : command!.replace(/_/g, "-")} ${command === "skill" ? "" : args}` : args;
       if (["send", "rename", "renamethread"].includes(type) && !prompt && !(type === "send" && media)) { reply("Please include a message or name."); return; }
-      const action: CloudAction = { type, trackedId: target.id, sessionId, prompt, statusId, telegramMessageId: String(msg.message_id) };
+      const action: CloudAction = { type, trackedId: target.id, sessionId, prompt, statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId };
       this.enqueueTurn(reply, ["stop", "archive"].includes(type) ? "Stop requested. Confirming with Conductor." : "Queued for Conductor.",
         `${row.id}:action`, action, ["send", "review"].includes(type) && media ? { ...media, chatId, threadId, explicit: true } : undefined, row.id); return;
     }
@@ -476,7 +481,7 @@ export class CloudCommands {
       const ws = wizard.trackedId ? getWorkspace(wizard.trackedId) : undefined;
       if (!ws || ws.archivedAt || !this.store.binding(ws.id)) { reply("That workspace is no longer available, so no agent was started."); return; }
       linkTelegramMessage(chatId, String(msg.message_id), ws.id);
-      const action: CloudAction = { type: "thread", trackedId: ws.id, prompt, provider: wizard.provider, statusId, telegramMessageId: String(msg.message_id) };
+      const action: CloudAction = { type: "thread", trackedId: ws.id, prompt, provider: wizard.provider, statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId };
       this.enqueueTurn(reply, `New agent queued: ${providerLabel(wizard.provider)}.`, `${row.id}:thread`, action, media ? { ...media, chatId, threadId } : undefined, row.id);
       return;
     }
@@ -567,7 +572,7 @@ export class CloudCommands {
     // message in its topic launches it rather than dying on an empty project.
     const pinned = target.repoPath.startsWith("conductor-project:") ? target.repoPath.slice("conductor-project:".length) : undefined;
     const action: CloudAction = { type: this.store.binding(target.id) ? "send" : "launch", trackedId: target.id, sessionId,
-      projectId: launchProject?.id ?? pinned, prompt, statusId, telegramMessageId: String(msg.message_id),
+      projectId: launchProject?.id ?? pinned, prompt, statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId,
       ...(wizard ? { provider: wizard.provider } : {}) };
     const received = files.length > 1 ? `${files.length} attachments received. Preparing them for Conductor.` : "Attachment received. Preparing it for Conductor.";
     this.enqueueTurn(reply, (media ? received : "Task received and queued.") + (wizard ? ` Model: ${providerLabel(wizard.provider)}.` : "") + linked +

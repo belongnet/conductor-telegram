@@ -161,10 +161,17 @@ export async function adoptWorkspace(engine: CloudEngine, remote: ConductorApiWo
     store.db.prepare("UPDATE workspaces SET conductor_workspace_name=?,status=? WHERE id=?")
       .run(name, snapshots.some(s => s.status.status === "working") ? "running" : "done", ws.id);
     if (options.synced) store.set(`cloud-synced:${ws.id}`, true);
-    for (const {session, tail} of snapshots) {
+    for (const {session, status, tail} of snapshots) {
       const last = tail.at(-1);
       upsertThreadCursor({workspaceId: ws.id, sessionId: session.id, backendKind: "cloud-api",
         lastForwardedRowid: last?.sessionIndex ?? -1, lastMessageId: last?.id ?? null, title: session.name});
+      // A turn already running in Conductor has to be remembered, or the poll that sees it finish never records Done today.
+      if (status.status !== "working") continue;
+      let running;
+      try { running = nativeSessionProvider(session); } catch { continue; }
+      const sentAt = Date.parse(status.updatedAt);
+      store.set(`session:${session.id}`, { trackedId: ws.id, ...running, role: "task", seenWorking: true,
+        sentAt: Number.isFinite(sentAt) ? sentAt : Date.now() });
     }
     options.topic(ws.id, name);
     engine.notify(`sync-intro:${remote.id}`, ws.id,
