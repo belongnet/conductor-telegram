@@ -15,32 +15,33 @@
  * runs, amber for what needs the owner, and green only for what is done. Keep it under 4096 bytes after zlib -9.
  */
 export const MISSION_WIDGET_HTML = `<style>
-body{margin:0;padding:10px 12px 12px;font:14px/1.35 system-ui,sans-serif;color:var(--tg-theme-text-color)}
+body{margin:0;padding:12px;font:15px/1.35 "DM Sans",system-ui,sans-serif;color:var(--tg-theme-text-color)}
 :root{--a:#00D4AA;--w:#F59E0B;--g:#22C55E;--m:var(--tg-theme-hint-color);--b:var(--tg-theme-section-separator-color,#27272A)}
 @media (prefers-color-scheme:light){:root{--a:#00B894}}
+button{font-family:inherit;cursor:pointer}button:focus-visible{outline:2px solid var(--a)}button:active{opacity:.8}
 .h{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
-.t{font:600 11px ui-monospace,monospace;letter-spacing:.12em;color:var(--m)}
+.t{font:600 11px "JetBrains Mono",ui-monospace,monospace;letter-spacing:.12em;color:var(--m)}
 .t b{color:var(--a)}
-.r{font:11px ui-monospace,monospace;color:var(--m);background:none;border:0;padding:4px 0 4px 8px}
-.c{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:10px}
-.c button{border:1px solid var(--b);border-radius:6px;background:none;padding:6px 8px;text-align:left;color:inherit}
+.r{font:11px "JetBrains Mono",ui-monospace,monospace;color:var(--m);background:none;border:0;padding:4px 0 4px 8px}
+.c{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:12px}
+.c button{border:1px solid var(--b);border-radius:6px;background:none;padding:8px;text-align:left;color:inherit}
 .c button.on{border-color:var(--a)}
-.n{display:block;font:600 20px ui-monospace,monospace}
+.n{display:block;font:600 17px "JetBrains Mono",ui-monospace,monospace}
 .l{font-size:11px;color:var(--m);text-transform:uppercase;letter-spacing:.06em}
-.s{font:600 10px ui-monospace,monospace;letter-spacing:.12em;color:var(--m);margin:10px 0 4px}
-.i{display:block;width:100%;border:0;border-top:1px solid var(--b);background:none;padding:7px 0;text-align:left;color:inherit}
+.s{font:600 11px "JetBrains Mono",ui-monospace,monospace;letter-spacing:.12em;color:var(--m);margin:12px 0 4px}
+.i{display:block;width:100%;border:0;border-top:1px solid var(--b);background:none;padding:8px 0;text-align:left;color:inherit}
 .i div{display:flex;gap:8px;align-items:baseline}
-.d{width:7px;height:7px;border-radius:4px;flex:none;align-self:center}
-.k{font:600 13px ui-monospace,monospace;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.x{font:11px ui-monospace,monospace;color:var(--m);white-space:nowrap}
-.p{color:var(--m);font-size:12px;margin:2px 0 0 15px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.e{color:var(--m);font-size:12px;padding:6px 0}
-.f{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px}
+.d{width:8px;height:8px;border-radius:4px;flex:none;align-self:center}
+.k{font:600 13px "JetBrains Mono",ui-monospace,monospace;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.x{font:11px "JetBrains Mono",ui-monospace,monospace;color:var(--m);white-space:nowrap}
+.p{color:var(--m);font-size:13px;margin:4px 0 0 16px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.e{color:var(--m);font-size:13px;padding:8px 0}
+.f{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
 .f button{border:1px solid var(--b);border-radius:6px;background:none;padding:8px;color:inherit;font-size:13px}
 .f .pr{background:var(--a);border-color:var(--a);color:#0A0A0B;font-weight:600}
-.m{font-size:12px;color:var(--m);min-height:16px;margin-top:6px}
-.q{border:1px solid var(--w);border-radius:6px;padding:8px 10px;margin:4px 0 8px;font-size:13px;white-space:pre-wrap}
-.o{display:block;width:100%;margin-top:6px;border:1px solid var(--b);border-radius:6px;background:none;padding:8px;color:inherit;text-align:left;font-size:13px}
+.m{font-size:13px;color:var(--m);min-height:16px;margin-top:8px}
+.q{border:1px solid var(--w);border-radius:6px;padding:8px 12px;margin:4px 0 8px;font-size:13px;white-space:pre-wrap}
+.o{display:block;width:100%;margin-top:8px;border:1px solid var(--b);border-radius:6px;background:none;padding:8px;color:inherit;text-align:left;font-size:13px}
 </style>
 <div class="h"><span class="t"><b>&#9679;</b> MISSION CONTROL</span><button class="r" id="r">--:--</button></div>
 <div class="c" id="c"></div><div id="v"></div><div class="f" id="f"></div><div class="m" id="m"></div>
