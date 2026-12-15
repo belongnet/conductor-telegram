@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -27,6 +27,7 @@ async function hostedMcp(tools: Record<string, Handler>, options: { token?: stri
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
   const calls: string[] = [];
   const headers: IncomingMessage["headers"][] = [];
+  let notificationStream: ServerResponse | undefined;
   let down = false;
   const servers: McpServer[] = [];
   const register = (server: McpServer, name: string, handler: Handler): void => {
@@ -58,6 +59,7 @@ async function hostedMcp(tools: Record<string, Handler>, options: { token?: stri
       await server.connect(transport);
       session = { transport, server };
     }
+    if (req.method === "GET") notificationStream = res;
     await session.transport.handleRequest(req, res, body);
   });
   await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
@@ -65,7 +67,15 @@ async function hostedMcp(tools: Record<string, Handler>, options: { token?: stri
   return {
     url, calls, headers, servers,
     setDown(value: boolean) { down = value; },
-    addTool(name: string, handler: Handler) { for (const server of servers) register(server, name, handler); },
+    async addTool(name: string, handler: Handler) {
+      // The SDK opens the notification stream independently of the initial tools/list POST.
+      // This server has no event store, so a notification sent before GET connects is lost.
+      for (let attempt = 0; attempt < 100 && !notificationStream?.headersSent; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(notificationStream?.headersSent && notificationStream.statusCode === 200, "MCP notification stream did not open");
+      for (const server of servers) register(server, name, handler);
+    },
     async close() {
       for (const server of servers) await server.close().catch(() => undefined);
       http.closeAllConnections();
@@ -179,17 +189,17 @@ test("MCP outages are reported as unavailable and the next call reconnects", asy
 
 test("MCP tool discovery follows the server's list_changed notifications", async () => {
   const server = await hostedMcp({ whoami: () => ok(IDENTITY) });
+  const mcp = client(server.url, { identity: null });
   try {
-    const mcp = client(server.url, { identity: null });
     assert.deepEqual(await mcp.availableTools(), ["whoami"]);
-    server.addTool("list_sections", () => ok({ data: [{ id: "sec-1", name: "Backend", workspaceIds: ["ws-1"] }], offset: 0, hasMore: false }));
+    await server.addTool("list_sections", () => ok({ data: [{ id: "sec-1", name: "Backend", workspaceIds: ["ws-1"] }], offset: 0, hasMore: false }));
     for (let attempt = 0; attempt < 50 && !(await mcp.supports("list_sections")); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(await mcp.supports("list_sections"));
     assert.equal((await mcp.listSections())[0]?.name, "Backend");
-    await mcp.close();
   } finally {
+    await mcp.close();
     await server.close();
   }
 });
