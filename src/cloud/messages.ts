@@ -17,6 +17,14 @@ export function isSubmittedMessage(message: ConductorApiMessage, submittedId: st
   return message.id === submittedId || (message.type === "userMessage" && messageEnvelope(message.content)?.id === submittedId);
 }
 
+/** The native turn may be named on either the input or the provider event. */
+export function nativeTurnId(message: ConductorApiMessage): string | undefined {
+  const envelope = messageEnvelope(message.content);
+  const id = envelope?.turnId ?? envelope?.userMessageId ??
+    (message.type === "userMessage" ? envelope?.id ?? message.id : undefined);
+  return typeof id === "string" && id ? id : undefined;
+}
+
 export function nativeTurnFailure(raw: Record<string, any> | undefined): string | undefined {
   if (raw?.event?.type === "turn.failed") return String(raw.event.error?.message ?? "Provider turn failed").slice(0, 1000);
   if (raw?.type === "result" && (raw.is_error === true || /^error/.test(raw.subtype ?? ""))) {

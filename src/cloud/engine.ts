@@ -8,7 +8,7 @@ import { ModelCatalog } from "./models.js";
 import { recordActivity } from "./activity.js";
 import { deterministicUuid } from "../lanes/controller-policy.js";
 import { assistantTextFromTranscriptEvent, GITHUB_PR_URL_RE, githubPrUrlMatchesRepo } from "../lanes/decide.js";
-import { findSubmittedMessage, isSubmittedMessage, messageEnvelope, nativeTurnFailure, nativeSessionProvider, ATTACHMENTS_ONLY_PROMPT } from "./messages.js";
+import { findSubmittedMessage, isSubmittedMessage, messageEnvelope, nativeTurnFailure, nativeTurnId, nativeSessionProvider, ATTACHMENTS_ONLY_PROMPT } from "./messages.js";
 import { repositoryRemoteIdentity } from "../lanes/repository-identity.js";
 import { getWorkspace, updateWorkspaceConductorBinding, updateWorkspaceStatus, getNewEvents, getDecision, linkTelegramMessage,
   upsertThreadCursor, getThreadCursor, pendingCloudMessageCanSend, getRepoTopicByThreadId, getWorkspaceByThreadId,
@@ -62,6 +62,8 @@ interface SessionState {
   fileIds?: string[];
   reviewValid?: boolean; reviewBase?: string;
   turnId?: string; nativeCompleted?: boolean; nativeFailure?: string; statusId?: string;
+  /** Turns started outside Telegram have no authority to resume or replace their agent. */
+  observationId?: string;
 }
 /** A message to a sleeping workspace is queued and wakes it; only after this long is silence a stalled turn. */
 const WAKE_GRACE_MS = 300_000;
@@ -1067,7 +1069,7 @@ export class CloudEngine {
     // session has no possible predecessor and may use its next working observation immediately.
     const sharedSessionSubmission = (submissionQueued || reconciledSubmission) &&
       (!!binding.synced || !!state.sentMessageId);
-    this.store.set(`session:${sessionId}`, { ...state, sentMessageId: payload.messageId, sentAt: Date.now(), terminal: false, stopped: false, episode, statusId,
+    this.store.set(`session:${sessionId}`, { ...state, observationId: undefined, sentMessageId: payload.messageId, sentAt: Date.now(), terminal: false, stopped: false, episode, statusId,
       taskPrompt: action.recovery ? state.taskPrompt ?? action.prompt : action.prompt,
       fileIds,
       seenWorking: false, seenReply: false,
@@ -1388,6 +1390,19 @@ export class CloudEngine {
       // A send or stop can commit while either upstream read waits. Apply the
       // transcript to that current turn, never write back the pre-read snapshot.
       state = this.store.get<SessionState>(`session:${session.id}`);
+      // Older linked sessions had only a working timestamp. Never infer recovery authority from it.
+      if (binding.synced && state?.seenWorking && !state.sentMessageId && !state.observationId) {
+        state.observationId = state.turnId ?? `linked:${state.sentAt}`;
+      }
+      const observe = (id: string, turnId?: string): SessionState | undefined => {
+        let provider;
+        try { provider = nativeSessionProvider(session); } catch { return undefined; }
+        return { trackedId, ...provider, role: "task", observationId: id, turnId,
+          sentAt: Date.parse(status.updatedAt) || Date.now(), seenWorking: status.status === "working" };
+      };
+      if (binding.synced && status.status === "working" && (!state || (state.terminal && !state.stopped))) {
+        state = observe(`working:${cursor?.lastMessageId ?? ""}:${status.updatedAt}`) ?? state;
+      }
       const turnStart = state?.sentMessageId ? messages.findIndex(m => isSubmittedMessage(m, state!.sentMessageId!)) : -1;
       if (state && turnStart >= 0) {
         const turnId = messageEnvelope(messages[turnStart].content)?.turnId;
@@ -1397,8 +1412,13 @@ export class CloudEngine {
         if (cursor && message.sessionIndex <= cursor.lastForwardedRowid) continue;
         const text = telegramReplyText(transcriptText(message));
         const envelope = message.type === "agent" ? messageEnvelope(message.content) : undefined;
-        const nativeTurn = envelope?.turnId ?? envelope?.userMessageId;
-        const currentReply = state && (typeof nativeTurn === "string"
+        const nativeTurn = nativeTurnId(message);
+        if (binding.synced && nativeTurn && !state?.stopped && (!state || state.observationId || state.terminal) &&
+            nativeTurn !== state?.turnId && nativeTurn !== state?.sentMessageId) {
+          if (state?.observationId && state.nativeCompleted) this.finishObservation(session.id, state);
+          state = observe(nativeTurn, nativeTurn) ?? state;
+        }
+        const currentReply = state && (state.observationId ? !nativeTurn || nativeTurn === state.turnId : typeof nativeTurn === "string"
           ? nativeTurn === (state.turnId ?? state.sentMessageId)
           : ((turnStart >= 0 && index > turnStart) || (turnStart < 0 && state.sentAt && Date.parse(message.receivedAt) >= state.sentAt)));
         if (state && currentReply) {
@@ -1459,6 +1479,16 @@ export class CloudEngine {
         }
       }
       if (!state || state.terminal || state.stopped || binding.stopped || this.store.get(`stop:${trackedId}`)) continue;
+      if (state.observationId) {
+        if (messages.length < 100 && status.status !== "working") {
+          const observation = state;
+          this.store.db.transaction(() => {
+            this.finishObservation(session.id, observation, status.status === "error" ? status.errorMessage ?? status.lastError ?? "Conductor session error" : undefined);
+            this.store.set(`session:${session.id}`, observation);
+          })();
+        }
+        continue;
+      }
       const pendingQuestion = this.store.db.prepare("SELECT 1 FROM decisions WHERE workspace_id=? AND answered_at IS NULL LIMIT 1").get(trackedId);
       const dormant = lifecycle.status === "sleeping" || lifecycle.status === "unstarted";
       if (status.status === "idle" && !state.nativeFailure && messages.length < 100 && !pendingQuestion && state.seenReply && (!dormant || state.nativeCompleted)) {
@@ -1521,7 +1551,7 @@ export class CloudEngine {
     const currentWorkspace = getWorkspace(trackedId);
     if (currentWorkspace && !currentWorkspace.archivedAt && currentWorkspace.status !== "archived") {
       if (stopped) updateWorkspaceStatus(trackedId, "stopped");
-      else if (binding.synced && !pendingAction && !states.length) updateWorkspaceStatus(trackedId, active ? "running" : "done");
+      else if (binding.synced && !pendingAction && (active || !states.length)) updateWorkspaceStatus(trackedId, active ? "running" : "done");
       else if (!active && !pendingAction && states.length && states.every(s => s.terminal || s.stopped)) updateWorkspaceStatus(trackedId, "done");
     }
     const awaitingTurn = !stopped && (pendingAction || states.some(state => !state.terminal && !state.stopped));
@@ -1533,6 +1563,14 @@ export class CloudEngine {
     }
     this.store.set(`poll-after:${trackedId}`, Date.now() + (backlog ? 1000 : (!stopped && active) || awaitingTurn ? 15_000 : 60_000));
     this.store.set(`poll-success:${trackedId}`, Date.now());
+  }
+
+  private finishObservation(sessionId: string, state: SessionState, error?: string): void {
+    if (state.terminal || state.stopped || this.store.get(`stop:${state.trackedId}`)) return;
+    const failure = state.nativeFailure ?? error;
+    state.terminal = true;
+    recordActivity(this.store, { key: `observed:${sessionId}:${state.observationId}`, workspaceId: state.trackedId, sessionId,
+      kind: failure ? "failed" : "finished", detail: failure ? safeDetail(failure, 200) : undefined });
   }
 
   private currentTurn(sessionId: string, state: SessionState): boolean {

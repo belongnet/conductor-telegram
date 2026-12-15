@@ -351,6 +351,10 @@ test("group Link follows in the group",()=>fixture(async f=>{
  await f.work();
  const tracked=f.store.bindings().find(b=>b.binding.workspaceId==="remote-1")!.id;
  assert.equal(getWorkspace(tracked)!.telegramChatId,GROUP,text(f.latest(j=>j.statusOf===id).job));
+ assert.equal(f.store.get("cloud-synced:"+tracked), true);
+ await f.deliver();
+ await f.say("immediate follow-up", {chat:{id:Number(GROUP),type:"supergroup"},message_thread_id:f.topic(tracked)});
+ assert.ok(f.messages.some(m => m.sessionId === "remote-1-s" && m.content.includes("immediate follow-up")));
 },{chat:String(OWNER),sync:GROUP}));
 
 // src/cloud/commands.ts:479
@@ -581,4 +585,70 @@ test("an active question remains visible after later tasks have been closed",()=
  for(let i=0;i<50;i++)question(f,another.id,"Later question "+i);
  updateWorkspaceStatus(another.id,"stopped");
  assert.ok(buildSnapshot(f.store,[GROUP]).attention.some(d=>d.decisionId===original));
+}));
+
+async function linkWorking(f: Fixture): Promise<string> {
+  f.remoteWorkspaces.push({ id: "remote-1", name: "Remote", creatorId: "owner", repoUrl: "https://github.com/org/repo",
+    deepLink: "conductor://remote-1", state: "ready", createdAt: "" });
+  f.status.set("remote-1-s", "working");
+  const card = `update:${await f.say("/workspaces conductor")}:card`;
+  await f.deliver();
+  await f.press(card, f.button(f.job(card), /^Link/));
+  return f.store.bindings()[0].id;
+}
+
+async function poll(f: Fixture, ws: string): Promise<void> {
+  f.store.set(`poll-after:${ws}`, 0);
+  await f.engine.pollWorkspace(ws, f.store.binding(ws)!);
+}
+
+test("discovered work never starts recovery or wakes a sleeping workspace before a Telegram send", () => fixture(async f => {
+  const ws = await linkWorking(f);
+  const sessionId = "remote-1-s";
+  const status = f.api.getSessionStatus;
+  f.api.getSessionStatus = async id => ({ ...await status(id), errorMessage: "usage limit exceeded" });
+  f.status.set(sessionId, "error");
+  f.restart();
+  await poll(f, ws);
+  await f.work();
+  assert.equal(f.mutations.length, 0);
+  assert.equal(getWorkspace(ws)?.status, "done");
+  assert.equal(f.store.db.prepare("SELECT kind FROM gateway_activity ORDER BY id DESC").pluck().get(), "failed");
+  f.status.set(sessionId, "working");
+  await poll(f, ws);
+  f.api.getWorkspaceStatus = async () => ({ workspaceId: "remote-1", status: "sleeping" });
+  f.status.set(sessionId, "idle");
+  await poll(f, ws);
+  await f.work();
+  assert.equal(f.mutations.length, 0);
+  f.engine.queue("explicit", { type: "send", trackedId: ws, sessionId, prompt: "continue" });
+  await f.work();
+  assert.equal(f.store.get<any>(`session:${sessionId}`).observationId, undefined);
+  assert.equal(f.mutations.filter(([name]) => name === "sendMessage").length, 1);
+}));
+
+test("linked turns with native ids finish once each, even across restarts", () => fixture(async f => {
+  const sessionId = "remote-1-s";
+  const event = (turnId: string, sessionIndex: number, completed: boolean) => ({
+    id: `row-${sessionIndex}`, sessionId, sessionIndex, receivedAt: new Date().toISOString(), type: "agent",
+    content: { turnId, rawPayload: completed ? { event: { type: "turn.completed" } } : { type: "progress" } },
+  });
+  f.messages.push(event("first", 0, false));
+  const ws = await linkWorking(f);
+  assert.equal(f.store.get<any>(`session:${sessionId}`).turnId, "first");
+  for (const turn of ["first", "second"]) {
+    if (turn === "second") {
+      f.status.set(sessionId, "working");
+      f.messages.push(event(turn, 2, false));
+      await poll(f, ws);
+      assert.equal(getWorkspace(ws)?.status, "running");
+    }
+    f.messages.push(event(turn, f.messages.length, true));
+    f.status.set(sessionId, "idle");
+    await poll(f, ws);
+    assert.equal(getWorkspace(ws)?.status, "done");
+    f.restart();
+    await poll(f, ws);
+  }
+  assert.equal(f.store.db.prepare("SELECT count(*) FROM gateway_activity WHERE kind='finished'").pluck().get(), 2);
 }));

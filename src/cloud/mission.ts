@@ -1121,7 +1121,7 @@ export class MissionControl {
     if (candidates.length !== 1) { this.refuse(ctx, "This workspace's repository does not match exactly one Conductor project, so it cannot be linked safely."); return; }
     // Follow it in the chat that asked, so a link tapped in the synced group does not land in the private chat.
     const chatId = ctx.chatId;
-    const trackedId = await adoptWorkspace(this.engine, remote, candidates[0], chatId, { synced: false,
+    const trackedId = await adoptWorkspace(this.engine, remote, candidates[0], chatId, { synced: chatId === this.access.syncChatId,
       guidance: "Messages you send in its topic, or as replies to its messages, go to its selected thread. /threads chooses another.",
       topic: (id) => this.engine.openTopic(id) });
     if (!trackedId) { this.refuse(ctx, "Conductor has not finished creating its first thread yet. Try again in a minute."); return; }

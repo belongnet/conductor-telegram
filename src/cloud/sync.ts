@@ -2,7 +2,7 @@ import type {ConductorApiProject, ConductorApiWorkspace, ConductorApiSession, Co
 import {repositoryRemoteIdentity} from "../lanes/repository-identity.js";
 import {createWorkspace, getWorkspace, updateWorkspaceConductorBinding, upsertThreadCursor} from "../store/queries.js";
 import {CloudEngine, transcriptText} from "./engine.js";
-import {nativeSessionProvider} from "./messages.js";
+import {nativeSessionProvider, nativeTurnId} from "./messages.js";
 import {clip, creationKey, threadName, workspaceName} from "./names.js";
 import {enqueueTelegram, nextRowId} from "./telegram.js";
 
@@ -170,7 +170,9 @@ export async function adoptWorkspace(engine: CloudEngine, remote: ConductorApiWo
       let running;
       try { running = nativeSessionProvider(session); } catch { continue; }
       const sentAt = Date.parse(status.updatedAt);
+      const turnId = tail.map(nativeTurnId).filter(Boolean).at(-1);
       store.set(`session:${session.id}`, { trackedId: ws.id, ...running, role: "task", seenWorking: true,
+        observationId: turnId ?? `linked:${last?.id ?? status.updatedAt}`, turnId,
         sentAt: Number.isFinite(sentAt) ? sentAt : Date.now() });
     }
     options.topic(ws.id, name);
