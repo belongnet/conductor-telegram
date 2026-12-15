@@ -104,7 +104,7 @@ export class CloudWorkspaceSync {
     if (remote.state === "initializing") return;
     const input = store.get("cloud-sync-input") === "commands"
       ? `During migration use /send@${store.get<string>("telegram-bot-username")} <text> and /threads@${store.get<string>("telegram-bot-username")} to select a thread. Ordinary text and voice replies activate after the old gateway is disabled.`
-      : "Use /threads to choose a thread for Telegram. In a workspace with multiple threads, your first message waits for a thread choice. Replying to a forwarded message targets that message’s exact thread. Telegram’s selection is separate from the tab open in Conductor.";
+      : "Messages here follow the latest linked conversation. Use /threads to set a default, or reply to a specific message to reach its thread.";
     await adoptWorkspace(this.engine, remote, project, this.chatId, {guidance: input, synced: true, topic: (id, name) => this.topic(id, name)});
   }
 

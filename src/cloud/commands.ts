@@ -196,6 +196,32 @@ export class CloudCommands {
     if (!replyTarget && target && threadId && !target.repoPath.startsWith("conductor-project:") &&
       !this.store.binding(target.id) && getRepoTopicByThreadId(chatId, threadId)) target = undefined;
     let sessionId = replyTarget?.sessionId ?? undefined;
+    // Freeze the conversation visible when the owner posted, before transcription or upload.
+    // Direct replies already have an exact target. The engine owns explicit selections and recovery.
+    const topicSession = (ws: Workspace): string | undefined => {
+      if (sessionId || !threadId || ws.telegramThreadId !== threadId || ws.telegramChatId !== chatId ||
+          !this.store.get(`cloud-synced:${ws.id}`) || this.store.get(`selected-thread:${ws.id}`)) return sessionId;
+      const binding = this.store.binding(ws.id);
+      if (!binding?.synced) return undefined;
+      // Message links alone are chat-wide. Only count successful deliveries in this topic,
+      // excluding later messages that arrived while this Telegram update waited in the queue.
+      // Discovery queues the intro and snapshot before Telegram assigns a topic. Separate
+      // lookups keep both paths indexed even with years of deliveries in other topics.
+      const last = this.store.db.prepare(`WITH deliveries AS (
+          SELECT result,payload FROM gateway_queue WHERE conversation=? AND kind='telegram' AND state='done'
+          UNION ALL
+          SELECT result,payload FROM gateway_queue WHERE id IN (?,?) AND state='done'
+        )
+        SELECT l.session_id FROM deliveries q
+        JOIN telegram_message_links l ON l.chat_id=? AND l.telegram_message_id=CAST(json_extract(q.result,'$.message_id') AS TEXT)
+        WHERE l.workspace_id=? AND l.session_id IS NOT NULL
+          AND coalesce(json_extract(q.result,'$.message_thread_id'),json_extract(q.payload,'$.payload.message_thread_id'))=?
+          AND json_extract(q.result,'$.message_id') < ?
+        ORDER BY json_extract(q.result,'$.message_id') DESC LIMIT 1`)
+        .get(`${chatId}:${threadId}`, `sync-intro:${binding.workspaceId}:0`, `sync-snapshot:${binding.workspaceId}:0`,
+          chatId, ws.id, threadId, msg.message_id) as {session_id: string} | undefined;
+      return last?.session_id ?? binding.sessionId ?? undefined;
+    };
     if (callback) {
       const data = String(callback.data ?? "");
       const answer = (text?: string) => enqueueTelegram(this.store, `${row.id}:answer`,
@@ -469,7 +495,7 @@ export class CloudCommands {
       const type = SHORTCUTS.has(command!) ? "send" : command as CloudAction["type"];
       const prompt = SHORTCUTS.has(command!) ? `Use /${command === "skill" ? args : command!.replace(/_/g, "-")} ${command === "skill" ? "" : args}` : args;
       if (["send", "rename", "renamethread"].includes(type) && !prompt && !(type === "send" && media)) { reply("Please include a message or name."); return; }
-      const action: CloudAction = { type, trackedId: target.id, sessionId, prompt, statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId };
+      const action: CloudAction = { type, trackedId: target.id, sessionId: type === "send" ? topicSession(target) : sessionId, prompt, statusId, telegramMessageId: String(msg.message_id), telegramChatId: chatId };
       this.enqueueTurn(reply, ["stop", "archive"].includes(type) ? "Stop requested. Confirming with Conductor." : "Queued for Conductor.",
         `${row.id}:action`, action, ["send", "review"].includes(type) && media ? { ...media, chatId, threadId, explicit: true } : undefined, row.id); return;
     }
@@ -570,6 +596,7 @@ export class CloudCommands {
       })();
     }
     if (!target) throw new Error("Could not create workspace record");
+    sessionId = topicSession(target);
     // A reply to any photo of an album reaches the work the album started.
     for (const message of messages) linkTelegramMessage(chatId, String(message.message_id), target.id, sessionId);
     // A workspace whose launch never landed is still bound to its project by its own record, so a later

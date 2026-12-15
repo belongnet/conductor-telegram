@@ -133,9 +133,70 @@ test("new messages in an initially empty native session forward and replies reta
   assert.equal(f.store.get<any>("session:old")?.agent, "claude", "replies use the target session's model, not the default thread's model");
 }));
 
-test("plain replies never use a discovered default when multiple native threads exist", () => fixture(async f => {
+test("a synced topic follows its binding until a linked conversation arrives", () => fixture(async f => {
   await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
-  // Discovery chose Codex. The user is looking at the Fable thread in Conductor.
+  const post = async (n: number, message: object) => {
+    f.store.ingest([{update_id: n, message: {message_id: n, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, ...message}}]);
+    await processQueue(f.store, ["update"], row => f.commands().handle(row));
+    await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  };
+  await post(9, {text: "go"});
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent"]);
+  for (const [n, topic, session] of [[10, 7, "old"], [11, 8, "recent"], [15, 7, "recent"]] as const) {
+    enqueueText(f.store, `reply-${n}`, "-42", "response", {threadId: topic, workspaceId: id, sessionId: session});
+    f.store.finish(`reply-${n}:0`, {message_id: n, message_thread_id: topic});
+    linkTelegramMessage("-42", String(n), id, session);
+  }
+  await post(12, {voice: {file_id: "voice-note"}});
+  const reserved = JSON.parse(f.store.row("update:12:media")!.payload).action;
+  assert.equal(reserved.sessionId, "old");
+  assert.equal(reserved.mediaPending, true);
+  f.store.set(`selected-thread:${id}`, "recent");
+  f.store.set("media-transcript:update:12:media:0", "Send your voice note now");
+  await processQueue(f.store, ["media"], row => f.commands().media(row));
+  await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent", "old"]);
+  assert.match(f.sends[1].message, /^Send your voice note now/);
+  assert.equal(f.store.row("update:12:action:choose-thread:0"), undefined);
+}));
+
+test("a delivered discovery snapshot keeps its thread even when a sibling anchors the binding", () => fixture(async f => {
+  delete f.sessions[1].model;
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.finish("sync-snapshot:native-1:0", {message_id: 8, message_thread_id: 7});
+  linkTelegramMessage("-42", "8", id, "recent");
+  f.store.ingest([{update_id: 9, message: {message_id: 9, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "continue"}}]);
+  await processQueue(f.store, ["update"], row => f.commands().handle(row));
+  assert.equal(JSON.parse(f.store.row("update:9:action")!.payload).sessionId, "recent");
+  await assert.rejects(f.engine.action(f.store.row("update:9:action")!), /model is unavailable/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("an archived topic destination cannot silently redirect a message to a sibling", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.sessions[1].archivedAt = "2026-01-03T00:00:00Z";
+  f.store.ingest([{update_id: 9, message: {message_id: 9, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "go"}}]);
+  await processQueue(f.store, ["update"], row => f.commands().handle(row));
+  await assert.rejects(f.engine.action(f.store.row("update:9:action")!), /thread was archived/);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("topic commands honor an explicit selection and direct replies override it", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.set(`selected-thread:${id}`, "recent");
+  linkTelegramMessage("-42", "8", id, "old");
+  for (const n of [9, 10]) {
+    f.store.ingest([{update_id: n, message: {message_id: n, chat: {id: -42}, from: {id: 9}, message_thread_id: 7,
+      text: "/send go", ...(n === 10 ? {reply_to_message: {message_id: 8}} : {})}}]);
+    await processQueue(f.store, ["update"], row => f.commands().handle(row));
+    await processQueue(f.store, ["cloud"], row => f.engine.action(row));
+  }
+  assert.deepEqual(f.sends.map(s => s.sessionId), ["recent", "old"]);
+}));
+
+test("a conflicting saved selection still asks before sending to another thread", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.store.set(`selected-thread:${id}`, "old");
   f.store.ingest([{update_id: 10, message: {message_id: 10, chat: {id: -42}, from: {id: 9}, message_thread_id: 7, text: "go"}}]);
   await processQueue(f.store, ["update"], row => f.commands().handle(row));
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
