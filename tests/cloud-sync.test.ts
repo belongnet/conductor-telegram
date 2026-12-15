@@ -470,6 +470,35 @@ test("native rename cycles retain unique operations and archived work closes its
   assert.equal(f.store.bindings().length, 1); assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
 }));
 
+test("a workspace Conductor no longer has is retired instead of failing discovery on every scan", () => fixture(async f => {
+  await f.sync.sync(); const [{id}] = f.store.bindings(); updateWorkspaceThreadId(id, 7);
+  f.workspaces.length = 0;
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("Conductor API request failed: Workspace not found", 404); };
+  await f.sync.sync();
+  assert.ok(getWorkspace(id)?.archivedAt);
+  assert.equal(getWorkspace(id)?.status, "archived");
+  assert.equal(f.store.get<any>("cloud-sync-status")?.failures, 0);
+  assert.equal(getThreadCursor(id, "recent")?.lastMessageId, "baseline");
+  await f.sync.sync();
+  assert.equal(f.store.get<any>("cloud-sync-status")?.failures, 0, "a retired workspace is not asked about again");
+}));
+
+test("polling a missing Conductor workspace retires it", () => fixture(async f => {
+  await f.sync.sync(); const [{id, binding}] = f.store.bindings();
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("Conductor API request failed: Workspace not found", 404); };
+  await f.engine.pollWorkspace(id, binding);
+  assert.ok(getWorkspace(id)?.archivedAt);
+  assert.equal(getWorkspace(id)?.status, "archived");
+  assert.equal(f.store.get<number>(`poll-after:${id}`), Number.MAX_SAFE_INTEGER);
+}));
+
+test("a temporary Conductor status error leaves the workspace in place", () => fixture(async f => {
+  await f.sync.sync(); const [{id, binding}] = f.store.bindings();
+  f.api.getWorkspaceStatus = async () => { throw new ConductorApiError("timed out", 503, true); };
+  await assert.rejects(() => f.engine.pollWorkspace(id, binding), (error: ConductorApiError) => error.status === 503);
+  assert.equal(getWorkspace(id)?.archivedAt ?? null, null);
+}));
+
 /** Conductor no longer lists the workspace, and says it is archived. */
 function archiveInConductor(f: ReturnType<typeof makeFixture>): void {
   f.workspaces.length = 0;

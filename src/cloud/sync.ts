@@ -1,4 +1,4 @@
-import type {ConductorApiProject, ConductorApiWorkspace, ConductorApiSession, ConductorApiSessionStatus, ConductorApiMessage} from "../integrations/conductor-api.js";
+import {ConductorApiError, type ConductorApiProject, type ConductorApiWorkspace, type ConductorApiSession, type ConductorApiSessionStatus, type ConductorApiMessage} from "../integrations/conductor-api.js";
 import {repositoryRemoteIdentity} from "../lanes/repository-identity.js";
 import {createWorkspace, getWorkspace, updateWorkspaceConductorBinding, upsertThreadCursor} from "../store/queries.js";
 import {CloudEngine, transcriptText} from "./engine.js";
@@ -42,8 +42,15 @@ export class CloudWorkspaceSync {
       const local = getWorkspace(id);
       if (local?.telegramChatId !== this.chatId || local.archivedAt || !store.get(`cloud-synced:${id}`) || seen.has(binding.workspaceId)) continue;
       jobs.push({id: binding.workspaceId, run: async () => {
-        const lifecycle = await api.getWorkspaceStatus(binding.workspaceId);
-        if (["archived", "deleted"].includes(lifecycle.status)) this.close(id);
+        try {
+          const lifecycle = await api.getWorkspaceStatus(binding.workspaceId);
+          if (["archived", "deleted"].includes(lifecycle.status)) this.close(id);
+        } catch (error) {
+          // Conductor returns 404, not a deleted status, once a workspace is gone. Counting that as a
+          // sync failure retries it every minute and leaves readiness false for work that cannot return.
+          if (error instanceof ConductorApiError && error.status === 404) this.close(id);
+          else throw error;
+        }
       }});
     }
     let index = 0;

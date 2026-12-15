@@ -1420,7 +1420,15 @@ export class CloudEngine {
     const ws = getWorkspace(trackedId); if (!ws || ws.archivedAt) { this.store.set(`poll-after:${trackedId}`, Number.MAX_SAFE_INTEGER); return; }
     const due = this.store.get<number>(`poll-after:${trackedId}`) ?? 0;
     if (Date.now() < due) return;
-    const lifecycle = await this.api.getWorkspaceStatus(binding.workspaceId);
+    let lifecycle;
+    try {
+      lifecycle = await this.api.getWorkspaceStatus(binding.workspaceId);
+    } catch (error) {
+      // A 404 is permanent: the workspace is gone. Leaving it as a poll error never records success,
+      // so the binding stays stalled and the gateway never becomes ready.
+      if (!(error instanceof ConductorApiError) || error.status !== 404) throw error;
+      lifecycle = {workspaceId: binding.workspaceId, status: "deleted" as const, updatedAt: new Date(0).toISOString()};
+    }
     // Retiring can happen while the status request is in flight. Do not let
     // this stale poll re-arm a workspace that has already been parked.
     if (getWorkspace(trackedId)?.archivedAt) {
