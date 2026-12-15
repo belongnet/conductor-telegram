@@ -38,6 +38,16 @@ export const MUTATION_TTL_MS = 30 * 60_000;
 export class Interactions<A> {
   constructor(private readonly store: GatewayStore, private readonly now: () => number = Date.now) {}
 
+  /** Only the first attempt can replace another picker. Retries must still own their original generation. */
+  opening(scope: string, generation: string): InteractionGroup {
+    return this.store.db.transaction(() => {
+      const key = `interaction-ref:opening:${generation}`;
+      if (this.store.get(key)) return { scope, generation };
+      this.store.set(key, { expiresAt: this.now() + MUTATION_TTL_MS });
+      return this.begin(scope, generation);
+    })();
+  }
+
   begin(scope: string, generation: string): InteractionGroup {
     this.store.set(`interaction-group:${scope}`, { generation, expiresAt: this.now() + MUTATION_TTL_MS });
     return { scope, generation };

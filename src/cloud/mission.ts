@@ -214,10 +214,12 @@ export class MissionControl {
     if (this.now() - row.created_at > WIDGET_ANSWER_MS) return;
     let answer: string;
     try {
-      const reply = this.widgetAnswer(String(query.data ?? ""), { chatId: chatId!, userId, rowId: row.id, via: "widget" });
+      const topic = this.dashboardThread(chatId!, query.message_id);
+      const reply = topic === null ? { answer: JSON.stringify({ e: "This dashboard is out of date. Open /home." }) }
+        : this.widgetAnswer(String(query.data ?? ""), { chatId: chatId!, userId, rowId: row.id, via: "widget" });
       answer = reply.answer;
       if (reply.open) this.store.enqueue("interaction", `widget-open:${row.id}`,
-        { open: { action: reply.open, chatId, userId, rowId: row.id, threadId: this.dashboardThread(chatId!, query.message_id) } }, `${row.id}:open`, 0);
+        { open: { action: reply.open, chatId, userId, rowId: row.id, threadId: topic } }, `${row.id}:open`, 0);
     } catch (error) {
       this.store.set("mission-widget-error", { at: this.now(), message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
       answer = JSON.stringify({ e: "That did not work. Try again." });
@@ -825,11 +827,12 @@ export class MissionControl {
   private async wizard(ctx: MissionContext, action: { p?: string; w?: string; m?: Provider; ag?: Provider["agent"]; step?: "effort"; pg?: number }): Promise<void> {
     // Only the last step, which asks for the task, leaves a launch armed. Change model and Back must not.
     const scope = wizardKey(ctx.chatId, ctx.threadId);
-    this.store.clear(scope);
-    // A later /new in this topic supersedes even a model fetch still in flight.
-    const previous = ctx.group ?? this.interactions.begin(scope, ctx.rowId);
-    const group = { scope, generation: ctx.rowId };
+    // Reserve an opening request once. An older lookup retry must never replace a more recent picker.
+    const previous = ctx.group ?? this.interactions.opening(scope, ctx.rowId);
     const current = () => this.interactions.current(previous, ctx.rowId);
+    if (!current()) return;
+    this.store.clear(scope);
+    const group = { scope, generation: ctx.rowId };
     const surface = this.surface(ctx);
     const b = (text: string, next: MissionAction, options: { style?: Button["style"]; mutation?: boolean } = {}) => this.button(ctx, surface.cardId, text, next, { ...options, group });
     const ws = action.w ? this.workspace(ctx, action.w) : undefined;
@@ -1190,17 +1193,17 @@ export class MissionControl {
 
   /**
    * The topic the dashboard widget was sent in. Widget queries do not carry a topic, so a follow-up card would
-   * otherwise land in General. Only the widget that is still the live dashboard keeps its topic.
+   * otherwise land in General. A superseded widget cannot open controls in General or in the newer dashboard’s topic.
    */
-  private dashboardThread(chatId: string, messageId: unknown): number | undefined {
+  private dashboardThread(chatId: string, messageId: unknown): number | null | undefined {
     const record = this.store.get<HomeRecord>(`home:${chatId}`);
-    if (!record?.threadId) return undefined;
+    if (!record) return undefined;
     if (messageId === undefined) return record.threadId;
     const anchor = this.store.row(record.anchorId);
     if (!anchor?.result) return record.threadId;
     try {
       const delivered = JSON.parse(anchor.result) as { message_id?: number };
-      if (delivered.message_id !== undefined && Number(delivered.message_id) !== Number(messageId)) return undefined;
+      if (delivered.message_id !== undefined && Number(delivered.message_id) !== Number(messageId)) return null;
     } catch { /* The dashboard's topic is still the best place for what the widget opens. */ }
     return record.threadId;
   }

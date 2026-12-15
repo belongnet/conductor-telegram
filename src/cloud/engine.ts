@@ -278,7 +278,11 @@ export class CloudEngine {
     // Cancel one thread: the thread is the one selected when cancel was asked for, including on a later retry.
     if (action.type === "cancel") {
       const sessionId = action.sessionId ?? binding?.sessionId;
-      if (sessionId) action = { ...action, sessionId, cancelTurnKey: action.cancelTurnKey ?? this.turnKey(sessionId) };
+      if (sessionId) {
+        const state = this.store.get<SessionState>(`session:${sessionId}`);
+        action = { ...action, sessionId, cancelTurnKey: action.cancelTurnKey ?? this.turnKey(sessionId),
+          cancelNativeId: action.cancelNativeId === undefined ? state?.turnId : action.cancelNativeId };
+      }
     }
     // Timestamp ties are common within one Telegram update batch. The queue transaction defines the boundary.
     const generationKey = `sleep-generation:${action.trackedId}`;
@@ -953,6 +957,8 @@ export class CloudEngine {
           throw error;
         }
       }
+      // A late creation may exist remotely, but it must not take over routing after the owner put the workspace to sleep.
+      if (this.stopped(row, action) || this.deferSubmission(row, action)) return;
       this.store.set(`created-session:${row.id}`, sessionId);
       this.store.set(`session:${sessionId}`, { trackedId: action.trackedId, ...provider, role: action.type === "review" ? "review" : "task",
         ...(review ? { reviewHead: review.head, reviewUrl: review.url, reviewBase: review.base, reviewValid: false } : {}) } satisfies SessionState);
@@ -1198,6 +1204,12 @@ export class CloudEngine {
     const superseded = () => this.status(`${row.id}:done`, action.trackedId, action.statusId,
       "That turn has changed. Nothing else was canceled. Check /status before canceling again.", sessionId);
     if (this.turnKey(sessionId) !== turnKey) return superseded();
+    if (action.cancelNativeId === undefined) {
+      // A later status lookup can fail before the first attempt reaches cancel. Bind the transcript first.
+      if (row.attempts > 1) return superseded();
+      action = { ...action, cancelNativeId: await this.remoteTurnId(sessionId) };
+      this.saveAction(row, action);
+    }
     if (this.submissionOutstanding(action.trackedId, sessionId)) {
       this.store.retry(row.id, "Waiting for the previous submission", 1000); return;
     }
@@ -1487,7 +1499,11 @@ export class CloudEngine {
       }
       const observe = (id: string, turnId?: string): SessionState | undefined => {
         let provider;
-        try { provider = nativeSessionProvider(session); } catch { return undefined; }
+        try { provider = nativeSessionProvider(session); }
+        catch {
+          if (!state) return undefined;
+          provider = { agent: state.agent, model: state.model, effort: state.effort };
+        }
         return { trackedId, ...provider, role: "task", observationId: id, turnId,
           sentAt: Date.parse(status.updatedAt) || Date.now(), seenWorking: status.status === "working" };
       };
@@ -1504,9 +1520,17 @@ export class CloudEngine {
         const text = telegramReplyText(transcriptText(message));
         const envelope = message.type === "agent" ? messageEnvelope(message.content) : undefined;
         const nativeTurn = nativeTurnId(message);
-        if (binding.synced && nativeTurn && !state?.stopped && (!state || state.observationId || state.terminal) &&
+        // The session status is for the last turn on the page. A completed Telegram turn and an app failure
+        // can arrive together, before an idle poll has marked the first one terminal.
+        const followsSubmission = state?.sentMessageId && (state.nativeCompleted ||
+          (message.type === "userMessage" && (turnStart >= 0 ? index > turnStart : Date.parse(message.receivedAt) > (state.sentAt ?? Infinity))));
+        if ((binding.synced || followsSubmission) && nativeTurn && !state?.stopped &&
+            (!state || state.observationId || state.terminal || followsSubmission) &&
             nativeTurn !== state?.turnId && nativeTurn !== state?.sentMessageId) {
           if (state?.observationId && state.nativeCompleted) this.finishObservation(session.id, state);
+          else if (state?.sentMessageId && state.nativeCompleted && !state.terminal && !state.nativeFailure && !this.store.get(`stop:${trackedId}`)) {
+            this.finishSubmission(session.id, state);
+          }
           state = observe(nativeTurn, nativeTurn) ?? state;
         }
         const currentReply = state && (state.observationId ? !nativeTurn || nativeTurn === state.turnId : typeof nativeTurn === "string"
@@ -1591,14 +1615,7 @@ export class CloudEngine {
           staleReview = current.head !== state.reviewHead || !!(state.reviewBase && current.base !== state.reviewBase);
           state.reviewValid = !staleReview;
         }
-        const recovered = !!state.episode && (this.store.get<string[]>(`recovery-providers:${state.episode}`)?.length ?? 0) > 1;
-        // A changed head invalidates findings the user may already be reading, so it interrupts; every other outcome is the card's final state.
-        if (staleReview) this.notify(`complete:${session.id}:${state.sentMessageId}`, trackedId, "The PR changed during review. These findings do not cover its current head; run /review again.", session.id);
-        else this.status(`complete:${session.id}:${state.sentMessageId}`, trackedId, state.statusId, state.role === "review"
-          ? `Review complete for ${state.reviewHead}. Findings do not bypass merge checks.` : recovered ? `Conductor task finished after recovery in ${state.agent} (${state.model}).` : "Conductor task finished.", session.id);
-        state.terminal = true; this.store.set(`session:${session.id}`, state);
-        recordActivity(this.store, { key: `finished:${session.id}:${state.sentMessageId}`, workspaceId: trackedId, sessionId: session.id, kind: "finished",
-          detail: state.role === "review" ? `Review of ${state.reviewHead?.slice(0, 7) ?? "PR"}` : firstLine(state.taskPrompt) });
+        this.finishSubmission(session.id, state, staleReview);
       } else if (status.status === "error" || (status.status === "idle" && state.nativeFailure && messages.length < 100)) {
         const detail = state.nativeFailure ?? status.errorMessage ?? status.lastError ?? "Unknown Conductor session error";
         if (recoverableProviderError(detail)) await this.recover(trackedId, binding, session.id, state, detail);
@@ -1655,6 +1672,22 @@ export class CloudEngine {
     }
     this.store.set(`poll-after:${trackedId}`, Date.now() + (backlog ? 1000 : (!stopped && active) || awaitingTurn ? 15_000 : 60_000));
     this.store.set(`poll-success:${trackedId}`, Date.now());
+  }
+
+  private finishSubmission(sessionId: string, state: SessionState, staleReview?: boolean): void {
+    const trackedId = state.trackedId;
+    this.store.db.transaction(() => {
+      const recovered = !!state.episode && (this.store.get<string[]>(`recovery-providers:${state.episode}`)?.length ?? 0) > 1;
+      // A changed head invalidates findings the user may already be reading, so it interrupts; every other outcome is the card's final state.
+      if (state.role === "review" && staleReview === undefined) {
+        this.notify(`complete:${sessionId}:${state.sentMessageId}`, trackedId, "Another turn started before review verification. Run /review again.", sessionId);
+      } else if (staleReview) this.notify(`complete:${sessionId}:${state.sentMessageId}`, trackedId, "The PR changed during review. These findings do not cover its current head; run /review again.", sessionId);
+      else this.status(`complete:${sessionId}:${state.sentMessageId}`, trackedId, state.statusId, state.role === "review"
+        ? `Review complete for ${state.reviewHead}. Findings do not bypass merge checks.` : recovered ? `Conductor task finished after recovery in ${state.agent} (${state.model}).` : "Conductor task finished.", sessionId);
+      state.terminal = true; this.store.set(`session:${sessionId}`, state);
+      recordActivity(this.store, { key: `finished:${sessionId}:${state.sentMessageId}`, workspaceId: trackedId, sessionId, kind: "finished",
+        detail: state.role === "review" ? `Review of ${state.reviewHead?.slice(0, 7) ?? "PR"}` : firstLine(state.taskPrompt) });
+    })();
   }
 
   private finishObservation(sessionId: string, state: SessionState, error?: string): void {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -15,7 +16,7 @@ import { processQueue } from "../src/cloud/telegram.js";
 import { ConductorApiError } from "../src/integrations/conductor-api.js";
 import { MISSION_WIDGET_HTML, encodeWidgetState } from "../src/cloud/mission-widget.js";
 import { recordActivity } from "../src/cloud/activity.js";
-import { applyTelegramFeatures } from "../src/cloud/runtime.js";
+import { applyTelegramFeatures, registerCommandMenu } from "../src/cloud/runtime.js";
 import { fixture, question, text, OWNER, GROUP, type Fixture } from "./mission-fixture.js";
 import { buildSnapshot } from "../src/cloud/mission-snapshot.js";
 
@@ -917,4 +918,253 @@ test("thread controls page through open and archived threads and reopen older on
     await press(/Next/);
     await press(/Reopen.*Agent 20/);
     assert.ok(f.mutations.some(([op, id]) => op === "unarchiveSession" && id === "s20"));
+  }));
+
+test("a status outage cannot retarget cancel to an unpolled native turn", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.status.set("s1", "working");
+    let turnId = "a";
+    f.api.getSessionMessageTail = async () => [{ type: "agent", content: { turnId } }];
+    const status = f.api.getSessionStatus;
+    f.api.getSessionStatus = async () => {
+      throw new ConductorApiError("outage", 503, true);
+    };
+    f.engine.queue("cancel", { type: "cancel", trackedId: ws });
+    await cloudStep(f);
+    assert.equal(JSON.parse(f.store.row("cancel")!.payload).cancelNativeId, "a");
+    turnId = "b";
+    f.api.getSessionStatus = status;
+    f.restart();
+    await f.work();
+    assert.equal(f.status.get("s1"), "working");
+    assert.equal(
+      f.mutations.some(([op]) => op === "cancelSession"),
+      false
+    );
+  }));
+
+test("an app failure on the same page as Telegram completion never restarts the completed work", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.store.bind(ws, { ...f.store.binding(ws)!, synced: true });
+    const state = f.store.get<any>("session:s1");
+    for (const [turnId, event] of [
+      [state.sentMessageId, { type: "turn.completed" }],
+      ["external", { type: "turn.failed", error: { message: "usage limit exceeded" } }],
+    ]) {
+      f.messages.push({
+        id: randomUUID(),
+        sessionId: "s1",
+        sessionIndex: f.messages.length,
+        type: "agent",
+        receivedAt: new Date().toISOString(),
+        content: { turnId, rawPayload: { event } },
+      });
+    }
+    f.api.getSessionStatus = async () => ({ workspaceId: "w1", sessionId: "s1", status: "error", errorMessage: "usage limit exceeded" });
+    await poll(f, ws);
+    assert.equal(f.store.get<any>("session:s1").observationId, "external");
+    assert.deepEqual(f.store.db.prepare("SELECT kind FROM gateway_activity ORDER BY id").pluck().all(), ["started", "finished", "failed"]);
+    assert.equal(f.store.db.prepare("SELECT count(*) FROM gateway_queue WHERE kind='cloud' AND state='pending'").pluck().get(), 0);
+  }));
+
+test("late thread creation cannot steal selection after sleep", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.store.set(`selected-thread:${ws}`, "s1");
+    const create = pauseCall(f, "createSession");
+    f.engine.queue("thread", { type: "thread", trackedId: ws, prompt: "obsolete" });
+    const starting = cloudStep(f);
+    await create.waiting;
+    f.engine.queue("sleep", { type: "sleep", trackedId: ws });
+    await cloudStep(f);
+    create.release();
+    await starting;
+    assert.equal(f.store.binding(ws)?.sessionId, "s1");
+    assert.equal(f.store.get(`selected-thread:${ws}`), "s1");
+    assert.equal(f.messages.length, 1);
+  }));
+
+test("an older opening retry cannot replace a newer wizard", () =>
+  fixture(async (f) => {
+    const ctx = { chatId: GROUP, rowId: "old", via: "command" as const };
+    const projects = f.api.listProjects;
+    f.api.listProjects = async () => {
+      throw new ConductorApiError("outage", 503, true);
+    };
+    await assert.rejects(f.commands.mission.run({ k: "new" }, ctx), /outage/);
+    f.api.listProjects = projects;
+    await f.say("/new p1");
+    f.restart();
+    await f.commands.mission.run({ k: "new" }, ctx);
+    const card = "update:1:card";
+    await f.deliver();
+    await f.press(card, f.button(f.job(card), /codex/));
+    assert.equal(f.commands.mission.wizardPending(GROUP), true);
+  }));
+
+test("a newer wizard supersedes a delayed project response", () =>
+  fixture(async (f) => {
+    const lookup = pauseCall(f, "listProjects");
+    const old = f.commands.mission.run({ k: "new" }, { chatId: GROUP, rowId: "old", via: "command" });
+    await lookup.waiting;
+    await f.say("/new");
+    lookup.release();
+    await old;
+    assert.equal(f.store.row("old:card"), undefined);
+    assert.ok(f.store.row("update:1:card"));
+  }));
+
+test("an accepted cancel with a lost response settles before sending the next turn", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.status.set("s1", "working");
+    const cancel = f.api.cancelSession;
+    f.api.cancelSession = async (id) => {
+      await cancel(id);
+      throw new Error("lost response");
+    };
+    const paused = pauseCall(f, "cancelSession");
+    f.engine.queue("cancel", { type: "cancel", trackedId: ws });
+    const canceling = cloudStep(f);
+    await paused.waiting;
+    f.engine.queue("later", { type: "send", sessionId: "s1", trackedId: ws, prompt: "newer" });
+    await cloudStep(f);
+    assert.equal(f.messages.length, 1);
+    paused.release();
+    await canceling;
+    assert.equal(f.store.get<any>("session:s1").terminal, true);
+    assert.equal(f.store.row("cancel")?.state, "done");
+    await f.work();
+    assert.equal(f.messages.length, 2);
+    assert.equal(f.store.get<any>("session:s1").terminal, false);
+  }));
+
+test("sleep suppresses pending media reservations but keeps the following message", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    const action = { type: "send" as const, trackedId: ws, mediaPending: true };
+    f.engine.queue("file:action", action);
+    f.store.enqueue("media", GROUP, { action }, "file:media");
+    f.engine.queue("sleep", { type: "sleep", trackedId: ws });
+    f.engine.queue("after", { type: "send", trackedId: ws, prompt: "continue" });
+    await f.work();
+    assert.equal(f.store.row("file:media")?.state, "done");
+    assert.equal(f.store.row("file:action")?.state, "done");
+    assert.equal(f.messages.length, 2);
+    assert.match(f.messages[1].content, /^continue/);
+  }));
+
+test("blocked uncertain submissions require reconciliation before sleep or cancel", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.engine.queue("unknown", { type: "send", trackedId: ws, sessionId: "s1" });
+    f.store.set("send-attempted:unknown", true);
+    f.store.retry("unknown", "receipt unknown", 0, true);
+    for (const type of ["sleep", "cancel"] as const) {
+      f.engine.queue(type, { type, trackedId: ws });
+      await f.work();
+      assert.equal(f.store.row(type)?.state, "blocked");
+    }
+    assert.ok(!f.mutations.some(([op]) => op === "cancelSession" || op === "sleepWorkspace"));
+  }));
+
+test("a queued agent cannot start after its provider is disabled", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    f.engine.queue("disabled", { type: "thread", trackedId: ws, provider: { agent: "cursor", model: "grok-4.7", effort: "high" } });
+    const all = f.engine.providers;
+    const filtered = all.filter((provider) => provider.agent !== "cursor");
+    Object.defineProperty(f.engine, "providers", { value: filtered });
+    await f.work();
+    assert.equal(f.store.row("disabled")?.state, "blocked");
+    assert.ok(!f.mutations.some(([op]) => op === "createSession"));
+  }));
+
+test("more than ten attachments use signed links for the complete turn", () =>
+  fixture(async (f) => {
+    const ws = await f.launch();
+    const fileIds = Array.from({ length: 11 }, (_, i) => f.bridge.save(ws, `item-${i}.txt`, Buffer.from("file")));
+    let allocations = 0;
+    f.api.createAttachment = async () => {
+      allocations++;
+      throw new Error("unexpected upload");
+    };
+    f.engine.queue("many", { type: "send", trackedId: ws, fileIds });
+    await f.work();
+    assert.equal(allocations, 0);
+    assert.equal(f.messages.length, 2);
+    for (const id of fileIds) assert.ok(f.messages[1].content.includes(id));
+  }));
+
+test("command menu startup records the Telegram result, including refusal and opt-out", () =>
+  fixture(async (f) => {
+    for (const state of ["set", "refused", "off"]) {
+      let attempts = 0;
+      await registerCommandMenu(
+        f.store,
+        async (method) => {
+          attempts++;
+          assert.equal(method, "setMyCommands");
+          if (state === "refused") throw new Error("unavailable");
+        },
+        { TELEGRAM_COMMAND_MENU: state === "off" ? "off" : "on" }
+      );
+      assert.equal(f.store.get<any>("command-menu").state, state);
+      assert.equal(attempts, state === "off" ? 0 : 1);
+    }
+  }));
+
+test("a superseded private widget cannot arm a new task in General or another topic", () =>
+  fixture(
+    async (f) => {
+      applyTelegramFeatures(f.store, {});
+      const card = `update:${await f.say("/home", { message_thread_id: 22 })}:home`;
+      await f.deliver();
+      await f.say("/home", { message_thread_id: 23 });
+      await f.deliver();
+      const update_id = f.nextUpdate();
+      f.store.ingest([
+        {
+          update_id,
+          widget_query: {
+            id: "obsolete",
+            from: { id: OWNER },
+            chat: { id: OWNER },
+            message_id: JSON.parse(f.store.row(card)!.result!).message_id,
+            data: "n",
+          },
+        },
+      ]);
+      await f.work();
+      assert.equal(f.store.row(`update:${update_id}:open`), undefined);
+      assert.match(f.calls.find((c) => c.method === "answerWidgetQuery")?.payload.data, /out of date/);
+    },
+    { chat: String(OWNER), owner: undefined }
+  ));
+
+test("a guided launch passes the chosen effort and fast mode to exactly one creation", () =>
+  fixture(async (f) => {
+    f.store.set("model-catalog", {
+      source: "conductor",
+      at: Date.now(),
+      favorites: [],
+      agents: [{ agent: "claude", models: ["fable-5-2"], efforts: ["high", "max"], fastModeModels: ["fable-5-2"] }],
+    });
+    const card = `update:${await f.say("/new p1")}:card`;
+    await f.deliver();
+    await f.press(card, f.button(f.job(card), /fable/));
+    const current = () => f.latest((j) => j.statusOf === card).job;
+    await f.press(card, f.button(current(), /Effort/));
+    const oldEffort = f.button(current(), /high/);
+    await f.press(card, f.button(current(), /max/));
+    await f.press(card, f.button(current(), /Fast mode/));
+    await f.say("Run selected");
+    const created = f.mutations.find(([name]) => name === "createWorkspace")![1] as any;
+    assert.equal(created.effort, "max");
+    assert.equal(created.fastMode, true);
+    await f.press(card, oldEffort);
+    assert.equal(f.commands.mission.wizardPending(GROUP), false);
+    assert.equal(f.engine.models.primary.effort, "high");
   }));

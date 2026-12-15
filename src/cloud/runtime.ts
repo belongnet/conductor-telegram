@@ -35,6 +35,15 @@ export function applyTelegramFeatures(store: GatewayStore, env: NodeJS.ProcessEn
   }
 }
 
+export async function registerCommandMenu(store: GatewayStore, rawCall: TelegramCall, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  // The command menu comes from the same registry as /help. A refusal leaves the previous menu in place.
+  // Each start records what happened to the menu, for /ping.
+  if (env.TELEGRAM_COMMAND_MENU?.trim().toLowerCase() !== "off") {
+    await rawCall("setMyCommands", { commands: menuCommands() })
+      .then(() => store.set("command-menu", { state: "set", at: Date.now() }), () => store.set("command-menu", { state: "refused", at: Date.now() }));
+  } else store.set("command-menu", { state: "off", at: Date.now() });
+}
+
 export function acquireGatewayLease(store: GatewayStore, owner: string, now = Date.now()): boolean {
   return store.db.transaction(() => {
     const lease = store.get<{ owner: string; until: number }>("gateway-lease");
@@ -137,12 +146,7 @@ export async function startCloudGateway(): Promise<void> {
   const commands = new CloudCommands(store, engine, call, ownerChatId, process.env.OWNER_USER_ID, syncChatId, syncInput as "all" | "commands");
   applyTelegramFeatures(store);
   commands.naturalLanguage = process.env.TELEGRAM_NATURAL_LANGUAGE?.trim().toLowerCase() !== "off";
-  // The command menu comes from the same registry as /help. A refusal leaves the previous menu in place.
-  // Each start records what happened to the menu, for /ping.
-  if (process.env.TELEGRAM_COMMAND_MENU?.trim().toLowerCase() !== "off") {
-    await rawCall("setMyCommands", { commands: menuCommands() })
-      .then(() => store.set("command-menu", { state: "set", at: Date.now() }), () => store.set("command-menu", { state: "refused", at: Date.now() }));
-  } else store.set("command-menu", { state: "off", at: Date.now() });
+  await registerCommandMenu(store, rawCall);
   const sync = syncChatId ? new CloudWorkspaceSync(engine, syncChatId) : undefined;
   store.set("cloud-sync-input", syncInput);
   store.set("cloud-sync-enabled", !!sync);
