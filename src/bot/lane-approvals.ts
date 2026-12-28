@@ -1,17 +1,21 @@
 /**
  * Human lane controls (cutover, rollback, archive approval, release, validate)
- * are approved with an emailed code: the standardized Belong OTP flow.
+ * are approved by the owner's own Telegram message: the sender's user id in
+ * Telegram's update is the owner's, and Command Center gives a short grant for
+ * that message without a code.
  *
- * A control from the owner with no live grant asks Command Center to email a
- * code, posts a prompt in the owner chat (in the owner's private chat with the
- * bot when the owner chat is a group, where other bots can read everything),
- * and waits. Only the owner's own reply to that prompt consisting of exactly six
- * digits is relayed for verification. The code message is then deleted (best
- * effort), the grant is kept in memory, and the waiting controls run with the
- * two approval headers. Later controls inside the grant run directly; a 401
- * asking for a fresh code drops the grant and asks again. Anything the owner
- * types that may hold a code is kept out of storage, routing and logs wherever
- * the bot reads it. Codes and grants are never written to disk or logs.
+ * When Command Center asks for a code instead (codes switched back on, or an
+ * older server), the standardized Belong OTP flow applies. A control with no
+ * live grant asks for an emailed code, posts a prompt in the owner chat (in the
+ * owner's private chat with the bot when the owner chat is a group, where other
+ * bots can read everything), and waits. Only the owner's own reply to that
+ * prompt consisting of exactly six digits is relayed for verification. The code
+ * message is then deleted (best effort), the grant is kept in memory, and the
+ * waiting controls run with the two approval headers. Later controls inside the
+ * grant run directly; a 401 asking for a fresh code drops the grant and asks
+ * again. Anything the owner types that may hold a code is kept out of storage,
+ * routing and logs wherever the bot reads it. Codes and grants are never written
+ * to disk or logs.
  */
 import { createHash } from "node:crypto";
 import type { Context } from "telegraf";
@@ -28,6 +32,8 @@ export const APPROVAL_PROMPT_PREFIX = "Approval code sent to ";
 /** How many controls may wait behind one emailed code. */
 export const MAX_WAITING_CONTROLS = 5;
 const DELETE_ATTEMPTS = 3;
+/** A command older than this, held back by downtime, is not applied without a code: it is sent again. */
+export const MAX_COMMAND_AGE_MS = 5 * 60_000;
 const DELETE_RETRY_MS = 500;
 
 /** The chat a control or a code reply came from, as the approval flow needs it. */
@@ -37,6 +43,8 @@ export interface ApprovalChat {
   userId?: string;
   /** Forwarded, sent through an inline bot or on behalf of a chat: never the owner, whoever pressed send. */
   relayed?: boolean;
+  /** When Telegram received the message, in milliseconds. */
+  sentAt?: number;
   reply(text: string): Promise<void>;
   /** Posts the code prompt as a forced reply to the triggering message; returns its message id. */
   prompt(text: string): Promise<number>;
@@ -115,6 +123,8 @@ export const APPROVAL_TEXT = {
   sendAttempts: "Approvals are paused after too many wrong codes. Try again later. Nothing was applied.",
   keyRefused: "Command Center refused the approval channel key. Check BELONG_APPROVAL_CHANNEL_KEY. Nothing was applied.",
   sendUnavailable: "The approval code service is unavailable. Nothing was applied; try again shortly.",
+  notAsked: "Command Center could not be asked just now. Nothing was applied; send the lane control again.",
+  tooOld: "That lane control was sent more than 5 minutes ago, so it was not applied. Send it again if you still want it.",
   invalid: "That code was not accepted. Reply to the approval prompt with the latest 6-digit code.",
   expired: "That code has expired. Nothing was applied; send the lane control again for a new code.",
   attempts: "Too many wrong codes. Nothing was applied; send the lane control again later for a new code.",
@@ -138,11 +148,13 @@ export const APPROVAL_TEXT = {
   deleteFailed: "Telegram did not let me delete your code message. Delete it yourself.",
   ownerOnly: "Only the owner can approve lane controls.",
   ownerChatOnly: "Send lane controls that need approval from the owner chat.",
-  needsOwner: "Lane approvals need OWNER_USER_ID so the code is bound to you. Nothing was applied.",
+  needsOwner: "Lane approvals need OWNER_USER_ID so approvals are bound to you. Nothing was applied.",
   notSetUp: (problem: string) => `Lane approvals are not set up: ${problem}. Nothing was applied.`,
   controlRefused: (label: string) =>
     `Command Center refused the approval for lane control ${label}. Check BELONG_APPROVAL_CHANNEL_KEY. Nothing was applied.`,
   controlFailed: (label: string, reason: string) => `Lane control ${label} was not applied: ${reason}.`,
+  controlUnknown: (label: string) =>
+    `Command Center did not confirm lane control ${label}, so it may or may not have been applied. Check /lanes before sending it again.`,
   freshRefused: (count: number) =>
     `Command Center asked for a fresh code again, so ${count} lane ${count === 1 ? "control was" : "controls were"} not applied. Send the lane control again.`,
   unexpected: "Lane approval stopped on an unexpected error. Check /lanes before trying again.",
@@ -164,14 +176,28 @@ export class LaneApprovals {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
-  /** Runs a human-gated control now with a live grant, or after the owner's emailed code. */
+  /**
+   * Runs a human-gated control the owner sent: with the live grant of an emailed code, or with the one
+   * Command Center gives for the message itself. Asks for a code only when Command Center wants one.
+   */
   async submit(chat: ApprovalChat, control: HumanLaneControl): Promise<void> {
     await this.exclusive(async () => {
       const ready = this.ready();
       if ("problem" in ready) return say(chat, ready.problem);
       if (chat.userId !== ready.ownerUserId || chat.relayed) return say(chat, APPROVAL_TEXT.ownerOnly);
       if (chat.chatId !== ready.ownerChatId) return say(chat, APPROVAL_TEXT.ownerChatOnly);
-      const approval = ready.client.approval();
+      let approval = ready.client.approval();
+      // Telegram holds messages while the bot is down, and the lanes may have moved on since.
+      if (!approval && chat.sentAt !== undefined && this.now() - chat.sentAt > MAX_COMMAND_AGE_MS) {
+        return say(chat, APPROVAL_TEXT.tooOld);
+      }
+      try {
+        approval ??= await ready.client.codeFreeApproval();
+      } catch (error) {
+        const keyRefused = error instanceof ApprovalChannelError && error.channelKeyRefused;
+        return say(chat, keyRefused ? APPROVAL_TEXT.keyRefused : APPROVAL_TEXT.notAsked);
+      }
+      // A grant the control route refuses falls back to the code (see `run`), so neither way can loop.
       if (approval) return this.run(chat, ready, [control], approval, false);
       return this.ask(chat, ready, [control]);
     }, chat);
@@ -352,7 +378,9 @@ export class LaneApprovals {
           chat,
           error instanceof LaneStateStoreError && error.status === 401
             ? APPROVAL_TEXT.controlRefused(control.label)
-            : APPROVAL_TEXT.controlFailed(control.label, controlFailureReason(error))
+            : answeredNo(error)
+              ? APPROVAL_TEXT.controlFailed(control.label, controlFailureReason(error))
+              : APPROVAL_TEXT.controlUnknown(control.label)
         );
         continue;
       }
@@ -506,6 +534,7 @@ export function telegrafApprovalChat(ctx: Context): ApprovalChat {
     chatId,
     userId: ctx.from?.id === undefined ? undefined : String(ctx.from.id),
     relayed: isRelayed(ctx.message as TelegramMessageLike | undefined),
+    sentAt: sentAt(ctx.message as TelegramMessageLike | undefined),
     reply: async (text) => {
       await ctx.reply(text);
     },
@@ -527,6 +556,11 @@ export function telegrafApprovalChat(ctx: Context): ApprovalChat {
       await ctx.telegram.deleteMessage(chatId, id);
     },
   };
+}
+
+/** A Telegram message's `date` (seconds) in milliseconds. */
+export function sentAt(message: TelegramMessageLike | undefined): number | undefined {
+  return typeof message?.date === "number" ? message.date * 1000 : undefined;
 }
 
 /** Durable ingestion keeps a possible code's text here, in memory only, until it is handled. */
@@ -614,16 +648,17 @@ function isBotCommand(text: string): boolean {
   return text.trimStart().startsWith("/");
 }
 
+/** Whether Command Center answered no. Without an answer, or on a server error, it may have stored the control. */
+function answeredNo(error: unknown): error is LaneStateStoreError & { status: number } {
+  return error instanceof LaneStateStoreError && error.status !== undefined && error.status < 500;
+}
+
 /** Fixed wording by status: Command Center's own words never reach the chat. */
-function controlFailureReason(error: unknown): string {
-  if (!(error instanceof LaneStateStoreError) || error.status === undefined) {
-    return "Command Center did not answer; try again";
-  }
+function controlFailureReason(error: LaneStateStoreError & { status: number }): string {
   if (error.status === 409) return "it conflicts with the current lane state; check /lanes";
   if (error.status === 400 || error.status === 422) return "Command Center found the request invalid";
   if (error.status === 403) return "Command Center refused it";
   if (error.status === 404) return "Command Center did not find what it names";
-  if (error.status >= 500) return "Command Center is unavailable; try again shortly";
   return `Command Center refused it (HTTP ${error.status})`;
 }
 

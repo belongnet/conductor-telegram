@@ -2,6 +2,11 @@
 
 All notable changes to conductor-telegram are documented here.
 
+## [1.0.1] - 2026-12-28
+
+### Changed
+- **Approve lane controls from the owner's Telegram message.** `/lanes cutover`, `rollback`, `archive-approval`, `release` and `validate` no longer ask for an emailed code when Command Center gives a grant for the owner's own message. Only the owner can send them, from the owner chat. The command line still asks for a code, and so does Telegram when Command Center wants one or does not offer the grant yet.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

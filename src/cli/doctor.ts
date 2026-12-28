@@ -440,7 +440,7 @@ export async function checkDurableLanes(
       fix: "Add the missing names to the configured Doppler environment, then rerun doctor",
     };
   }
-  // The Telegram process asks Command Center for emailed approval codes with
+  // The Telegram process asks Command Center for the owner's approvals with
   // this key; the headless standby worker never holds it.
   const channelKeyProblem = headlessStandby
     ? null
