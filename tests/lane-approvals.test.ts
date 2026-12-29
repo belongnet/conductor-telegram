@@ -1371,6 +1371,51 @@ test("/lanes cutover, rollback, archive-approval, release and validate run from 
   assert.equal(h.cc.sends.length, 0);
 });
 
+test("without the channel key, each gated /lanes control answers one sentence and nothing is asked or applied", async () => {
+  const h = harness({ BELONG_APPROVAL_CHANNEL_KEY: undefined });
+  setLaneApprovals(h.approvals);
+  const revision = "growth-v2-abc";
+  const created: unknown[] = [];
+  const replies: string[] = [];
+  const store = {
+    snapshot: async () => ({
+      controller: { active_revision_id: revision },
+      manifest: { revision_id: revision, manifest_json: { lanes: [{ id: "L1" }] } },
+      lane_controls: [
+        { manifest_revision_id: revision, lane_id: "L1", state: "held", control_id: "control-hold", run_id: "run-L1-1", merged_sha: "a".repeat(40) },
+      ],
+      runs: [{ workspace_id: "ws-1", legacy_verified: false, workspace_name: "untagged", lane_id: "L1", run_id: "run-L1-1" }],
+    }),
+    createControl: async (request: unknown) => {
+      created.push(request);
+      return { kind: "cutover", lane_id: null };
+    },
+    close: async () => undefined,
+  } as unknown as LaneStateStore;
+  try {
+    let messageId = 60;
+    for (const arg of [`cutover ${revision}`, "rollback", "archive-approval batch", "release L1", "validate L1"]) {
+      const ctx = {
+        message: { message_id: ++messageId, text: `/lanes ${arg}` },
+        chat: { id: Number(OWNER) },
+        from: { id: Number(OWNER) },
+        reply: async (text: string) => {
+          replies.push(text);
+          return {};
+        },
+        telegram: {},
+      };
+      await handleDurableLanes(ctx as never, arg, { openStore: async () => store });
+    }
+  } finally {
+    setLaneApprovals(undefined);
+  }
+  const notSetUp = APPROVAL_TEXT.notSetUp("set BELONG_APPROVAL_CHANNEL_KEY and COMMAND_CENTER_API_BASE_URL");
+  assert.deepEqual(replies, Array(5).fill(notSetUp));
+  assert.deepEqual(created, []);
+  assert.deepEqual([h.cc.grants.length, h.cc.sends.length, h.cc.verifies.length], [0, 0, 0]);
+});
+
 test("a command held back by downtime is not applied without a code; it is sent again", async () => {
   const h = harness();
   givesGrants(h);
