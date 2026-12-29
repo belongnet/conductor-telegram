@@ -76,7 +76,7 @@ test("Repeated completions use the most recent finish time", () =>
 test("all working sessions are available to cancel", () =>
   fixture(async (f) => {
     const ws = await f.launch();
-    for (let i = 2; i < 10; i++) f.sessions.push({ id: "s" + i, name: "worker " + i, model: "gpt-6.1-sol" });
+    for (let i = 2; i < 10; i++) f.sessions.push({ id: "s" + i, name: "worker " + i, model: "gpt-6.2-sol" });
     f.status.set("s9", "working");
     const id = "update:" + (await f.say("/status", { message_thread_id: f.topic(ws) })) + ":card";
     await f.deliver();
@@ -203,7 +203,7 @@ test("an old saved message cannot be chosen after resume", () =>
   fixture(async (f) => {
     const ws = await f.launch();
     f.store.bind(ws, { ...f.store.binding(ws)!, synced: true });
-    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.1-sol" });
+    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.2-sol" });
     const thread = { message_thread_id: f.topic(ws) };
     const id = await f.say("obsolete prompt", thread);
     const anchor = "update:" + id + ":action:choose-thread:0";
@@ -219,7 +219,7 @@ test("an old saved message cannot be chosen after resume", () =>
 test("cancel keeps its original session on API retry", () =>
   fixture(async (f) => {
     const ws = await f.launch();
-    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.1-sol" });
+    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.2-sol" });
     f.status.set("s1", "working");
     f.status.set("s2", "working");
     const status = f.api.getSessionStatus;
@@ -242,8 +242,8 @@ test("cancel keeps its original session on API retry", () =>
 test("latest reply reflects transcript time across sessions", () =>
   fixture(async (f) => {
     const ws = await f.launch();
-    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.1-sol" });
-    f.store.set("session:s2", { trackedId: ws, agent: "codex", model: "gpt-6.1-sol", role: "task", effort: "high" });
+    f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.2-sol" });
+    f.store.set("session:s2", { trackedId: ws, agent: "codex", model: "gpt-6.2-sol", role: "task", effort: "high" });
     const now = Date.now();
     for (const i of [1, 2])
       f.messages.push({
@@ -379,7 +379,7 @@ test("filtered question list is refreshed after answering", async () => {
   answers["f:r"] = {
     l: [
       ["w:abc12345", "web", "fable-5-2", now - 600, "Testing"],
-      ["w:def67890", "docs", "gpt-6.1-sol", now - 60],
+      ["w:def67890", "docs", "gpt-6.2-sol", now - 60],
     ],
   };
   nodes.get("c")!.children[0].onclick!();
@@ -770,7 +770,7 @@ for (const operation of ["stop", "external archive"]) {
     fixture(async (f) => {
       const ws = await f.launch();
       f.store.bind(ws, { ...f.store.binding(ws)!, synced: true });
-      f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.1-sol" });
+      f.sessions.push({ id: "s2", name: "Second", model: "gpt-6.2-sol" });
       const id = await f.say("obsolete", { message_thread_id: f.topic(ws) });
       const anchor = `update:${id}:action:choose-thread:0`;
       await f.deliver();
@@ -902,7 +902,7 @@ test("thread controls page through open and archived threads and reopen older on
   fixture(async (f) => {
     const ws = await f.launch();
     for (let i = 2; i <= 20; i++)
-      f.sessions.push({ id: `s${i}`, name: `Agent ${i}`, model: "gpt-6.1-sol", archivedAt: i > 10 ? new Date().toISOString() : null });
+      f.sessions.push({ id: `s${i}`, name: `Agent ${i}`, model: "gpt-6.2-sol", archivedAt: i > 10 ? new Date().toISOString() : null });
     const card = `update:${await f.say("/status", { message_thread_id: f.topic(ws) })}:card`;
     await f.deliver();
     await f.press(card, f.button(f.job(card), /^Threads$/));

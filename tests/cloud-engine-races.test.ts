@@ -14,9 +14,9 @@ test("default recovery ladder preserves the founder-approved order on the newest
     DEFAULT_PROVIDERS.map(({agent, model}) => `${agent}:${model}`),
     [
       "claude:fable-5-2",
-      "codex:gpt-6-astra",
-      "claude:opus-5-5-1m",
-      "codex:gpt-6.1-sol",
+      "codex:gpt-6.3-astra",
+      "claude:opus-5-6-1m",
+      "codex:gpt-6.2-sol",
       "cursor:grok-4.7",
     ]
   );

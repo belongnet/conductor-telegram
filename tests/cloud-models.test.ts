@@ -15,7 +15,7 @@ const WORKSPACE = { id: "ws-1", name: "alpha", createdAt: "2026-12-01T00:00:00Z"
 const LIVE = [
   { agent: "claude", configured: true, models: ["fable-5-2", "opus-5-5-1m", "haiku-4-5"], efforts: ["low", "medium", "high", "xhigh", "max"],
     fastModeModels: ["opus-5-5-1m"], defaultModel: "opus-5-5-1m", defaultEffort: "high" },
-  { agent: "codex", configured: true, models: ["gpt-6.2-sol", "gpt-6.1-sol"], efforts: ["low", "medium", "high", "xhigh"], fastModeModels: [], defaultModel: "gpt-6.2-sol" },
+  { agent: "codex", configured: true, models: ["gpt-6.2-sol", "gpt-6.3-astra"], efforts: ["low", "medium", "high", "xhigh"], fastModeModels: [], defaultModel: "gpt-6.2-sol" },
   { agent: "cursor", configured: false, models: ["grok-4.7"], efforts: [], fastModeModels: [] },
   { agent: "antigravity", configured: true, models: ["gemini-4"], efforts: [], fastModeModels: [] },
 ];
@@ -96,7 +96,7 @@ test("the model catalog puts favorites first, then the configured fallback order
       { agent: "claude", model: "retired-model" },
     ],
   });
-  const providers: Provider[] = [{ agent: "claude", model: "fable-5-2", effort: "high" }, { agent: "codex", model: "gpt-6.1-sol", effort: "high" }];
+  const providers: Provider[] = [{ agent: "claude", model: "fable-5-2", effort: "high" }, { agent: "codex", model: "gpt-6.2-sol", effort: "high" }];
   const catalog = new ModelCatalog(store, new ConductorReads(api, mcp), providers);
   const snapshot = await catalog.snapshot();
   assert.equal(snapshot.source, "conductor");
@@ -104,7 +104,7 @@ test("the model catalog puts favorites first, then the configured fallback order
   assert.deepEqual(snapshot.favorites.map(providerLabel), ["codex · gpt-6.2-sol · xhigh", "claude · opus-5-5-1m · high · fast"]);
   const choices = catalog.choices(snapshot);
   assert.deepEqual(choices.slice(0, 4).map(providerLabel), [
-    "codex · gpt-6.2-sol · xhigh", "claude · opus-5-5-1m · high · fast", "claude · fable-5-2 · high", "codex · gpt-6.1-sol · high",
+    "codex · gpt-6.2-sol · xhigh", "claude · opus-5-5-1m · high · fast", "claude · fable-5-2 · high", "codex · gpt-6.2-sol · high",
   ]);
   assert.ok(choices.some((choice) => choice.model === "haiku-4-5"));
   assert.equal(catalog.primary.model, "fable-5-2", "the configured default is untouched by favorites");

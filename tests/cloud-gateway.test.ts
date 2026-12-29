@@ -555,7 +555,7 @@ test("quota failure queues one fallback; an API outage never launches a replacem
   const notice = JSON.parse(f.store.row(noticeId)!.payload);
   assert.equal(notice.method, "editMessageText");
   assert.equal(notice.statusOf, "quota-ack:0", "provider fallback updates the existing turn card");
-  assert.equal(notice.payload.text, "claude (fable-5-2) hit a usage limit. Continuing in codex (gpt-6-astra); existing work is kept.");
+  assert.equal(notice.payload.text, "claude (fable-5-2) hit a usage limit. Continuing in codex (gpt-6.3-astra); existing work is kept.");
   assert.equal(f.store.row(`${noticeId}:topic:0`), undefined, "a fresh card in the workspace's own chat already says it");
   f.status("error"); await f.engine.pollWorkspace(f.ws.id, f.store.binding(f.ws.id)!);
   assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM gateway_queue WHERE id LIKE 'recover:%'").get() as any).n, 1);
@@ -661,7 +661,7 @@ test("provider recovery continues and completes on the original turn card", () =
   const continuation = JSON.parse(f.store.row(`${recovery.id}:sent`)!.payload);
   assert.equal(continuation.method, "editMessageText");
   assert.equal(continuation.statusOf, "recovery-ack:0");
-  assert.equal(continuation.payload.text, "Continuing in codex (gpt-6-astra) after claude (fable-5-2) stopped.",
+  assert.equal(continuation.payload.text, "Continuing in codex (gpt-6.3-astra) after claude (fable-5-2) stopped.",
     "the card's later state still names the model it replaced");
   const sessionId = f.sessions.at(-1).id as string;
   assert.equal(f.sessions.at(-1).name, "Recovery", "the replacement thread is named for what it is, not its creation key");
@@ -669,12 +669,12 @@ test("provider recovery continues and completes on the original turn card", () =
   f.messages.push({id: "recovered-answer", sessionId, type: "assistant", content: "Recovered result.",
     sessionIndex: f.messages.length, receivedAt: new Date().toISOString()});
   f.status("idle"); await f.engine.pollWorkspace(f.ws.id, f.store.binding(f.ws.id)!);
-  assert.match(JSON.parse(f.store.row(`transcript:${sessionId}:recovered-answer:0`)!.payload).payload.text, /^Recovery · gpt-6-astra\n/,
+  assert.match(JSON.parse(f.store.row(`transcript:${sessionId}:recovered-answer:0`)!.payload).payload.text, /^Recovery · gpt-6.3-astra\n/,
     "beside the thread that stopped, each reply says which model is speaking");
   const complete = JSON.parse(f.store.row(`complete:${sessionId}:${state.sentMessageId}`)!.payload);
   assert.equal(complete.method, "editMessageText");
   assert.equal(complete.statusOf, "recovery-ack:0");
-  assert.equal(complete.payload.text, "Conductor task finished after recovery in codex (gpt-6-astra).");
+  assert.equal(complete.payload.text, "Conductor task finished after recovery in codex (gpt-6.3-astra).");
 }));
 
 /** A forum-group workspace created under its creation key like every gateway launch, in a topic its launch opened. */
@@ -821,7 +821,7 @@ test("a fallback is also said in the workspace topic when its card is elsewhere,
   f.status("error", "You're out of usage credits. Switch to another model to continue.");
   await f.engine.pollWorkspace(f.ws.id, f.store.binding(f.ws.id)!);
   const id = `recover-notice:s1:${f.store.get<any>("session:s1").sentMessageId}`;
-  const text = "claude (fable-5-2) ran out of usage credits. Continuing in codex (gpt-6-astra); existing work is kept.";
+  const text = "claude (fable-5-2) ran out of usage credits. Continuing in codex (gpt-6.3-astra); existing work is kept.";
   const card = JSON.parse(f.store.row(id)!.payload);
   assert.equal(card.statusOf, "general-ack:0");
   assert.equal(card.payload.text, text);
@@ -858,14 +858,14 @@ test("a new thread is named for its task, and a rename Conductor loses still sen
 test("replies from a thread still named by its creation key read as what it is, with its model", () => fixture(async f => {
   await f.launch();
   // A recovery thread opened before threads were renamed.
-  f.sessions.push({id: "s2", name: "Task recover:s1:m1", model: "gpt-6-astra", deepLink: "conductor://s2"});
+  f.sessions.push({id: "s2", name: "Task recover:s1:m1", model: "gpt-6.3-astra", deepLink: "conductor://s2"});
   f.messages.push({id: "earlier-answer", sessionId: "s2", type: "assistant", content: "Looking into it.",
     sessionIndex: f.messages.length, receivedAt: new Date().toISOString()});
   await poll(f); // Anchors the thread's cursor on what it already said.
   f.messages.push({id: "late-answer", sessionId: "s2", type: "assistant", content: "Recovered result.",
     sessionIndex: f.messages.length, receivedAt: new Date().toISOString()});
   await poll(f);
-  assert.match(JSON.parse(f.store.row("transcript:s2:late-answer:0")!.payload).payload.text, /^Recovery · gpt-6-astra\n/);
+  assert.match(JSON.parse(f.store.row("transcript:s2:late-answer:0")!.payload).payload.text, /^Recovery · gpt-6.3-astra\n/);
 }));
 
 test("a fallback without a card is said once, in the workspace topic, linked to no thread", () => fixture(async f => {
@@ -875,7 +875,7 @@ test("a fallback without a card is said once, in the workspace topic, linked to 
   const id = `recover-notice:s1:${f.store.get<any>("session:s1").sentMessageId}`;
   const line = JSON.parse(f.store.row(`${id}:0`)!.payload);
   assert.equal(line.method, "sendMessage");
-  assert.equal(line.payload.text, "claude (fable-5-2) ran out of usage credits. Continuing in codex (gpt-6-astra); existing work is kept.");
+  assert.equal(line.payload.text, "claude (fable-5-2) ran out of usage credits. Continuing in codex (gpt-6.3-astra); existing work is kept.");
   assert.equal(line.payload.message_thread_id, 7);
   assert.equal(line.payload.disable_notification, true);
   assert.equal(line.sessionId, undefined, "a reply to the notice must follow the replacement, not the thread that stopped");
@@ -891,8 +891,8 @@ test("a replacement refused before it starts is also said in the workspace topic
   f.api.createSession = async () => { throw new ConductorApiError("Provider model unavailable", 400); };
   await processQueue(f.store, ["cloud"], row => f.engine.action(row));
   const recovery = f.store.db.prepare("SELECT id FROM gateway_queue WHERE kind='cloud' AND id LIKE 'recover:%'").get() as {id: string};
-  const id = `provider-rejected:${recovery.id}:codex:gpt-6-astra`;
-  const text = "codex (gpt-6-astra) rejected the run before it started. Trying claude (opus-5-5-1m).";
+  const id = `provider-rejected:${recovery.id}:codex:gpt-6.3-astra`;
+  const text = "codex (gpt-6.3-astra) rejected the run before it started. Trying claude (opus-5-6-1m).";
   const card = JSON.parse(f.store.row(id)!.payload);
   assert.equal(card.statusOf, "general-ack:0");
   assert.equal(card.payload.text, text);
@@ -2016,9 +2016,9 @@ test("all eligible providers are attempted once and a user stop prevents further
   assert.equal(f.sessions.length, 5);
   assert.deepEqual(f.store.get("recovery-providers:launch"), [
     "claude:fable-5-2",
-    "codex:gpt-6-astra",
-    "claude:opus-5-5-1m",
-    "codex:gpt-6.1-sol",
+    "codex:gpt-6.3-astra",
+    "claude:opus-5-6-1m",
+    "codex:gpt-6.2-sol",
     "cursor:grok-4.7",
   ]);
   f.engine.queue("stop", {type: "stop", trackedId: f.ws.id});
@@ -2089,7 +2089,7 @@ test("an unavailable provider rejected before launch is skipped without an uncer
   assert.equal(f.store.binding(f.ws.id)?.agent, "codex"); assert.equal(f.counts().sends, 1);
   assert.deepEqual(f.store.get("recovery-providers:launch"), [
     "claude:fable-5-2",
-    "codex:gpt-6-astra",
+    "codex:gpt-6.3-astra",
   ]);
 }));
 
@@ -3173,7 +3173,7 @@ test("bare /review trusts the gateway's record of each thread over its title", (
   // The task thread's title happens to start like a review's; the gateway's review thread was renamed by hand.
   f.sessions[0].name = "Review the auth module";
   f.sessions.push({id: "s2", name: "Security pass", deepLink: "conductor://s2"}, {id: "s3", name: "Review PR #4", deepLink: "conductor://s3"});
-  f.store.set("session:s2", {trackedId: f.ws.id, agent: "codex", model: "gpt-6-astra", effort: "high", role: "review"});
+  f.store.set("session:s2", {trackedId: f.ws.id, agent: "codex", model: "gpt-6.3-astra", effort: "high", role: "review"});
   const at = new Date().toISOString();
   f.messages.push(
     {id: "task-pr", sessionId: "s1", type: "assistant", content: "Opened https://github.com/org/repo/pull/12", sessionIndex: 1, receivedAt: at},

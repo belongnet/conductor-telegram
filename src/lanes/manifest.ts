@@ -17,6 +17,11 @@ const MODELS = [
   "fable-5-2",
   "opus-5-5-1m",
   "gpt-6.1-sol",
+  // Newest models (2026-12-29). Accepted the same way; the earlier names stay, so
+  // a stored manifest revision remains valid.
+  "opus-5-6-1m",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
 ] as const;
 export const APPROVED_PROVIDER_MODELS = {
   claude: "fable-5-1",
@@ -24,8 +29,8 @@ export const APPROVED_PROVIDER_MODELS = {
   cursor: "grok-4.7",
 } as const;
 export const APPROVED_PROVIDER_MODEL_OPTIONS = {
-  claude: ["fable-5-1", "opus-5-1m", "fable-5-2", "opus-5-5-1m"],
-  codex: ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"],
+  claude: ["fable-5-1", "opus-5-1m", "fable-5-2", "opus-5-5-1m", "opus-5-6-1m"],
+  codex: ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra"],
   cursor: ["grok-4.7"],
 } as const;
 export const APPROVED_PROVIDER_CAPACITY = {

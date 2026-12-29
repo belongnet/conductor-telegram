@@ -70,8 +70,8 @@ function createFixture(options: Options) {
     getWorkspaceStatus: async () => ({ workspaceId: "w1", status: "ready" }),
     listProjectWorkspaces: async () => [],
     listWorkspaces: async () => remoteWorkspaces,
-    listWorkspaceSessions: async (id: string) => id === "w1" ? sessions : [{ id: `${id}-s`, name: "App thread", deepLink: "conductor://app", model: "gpt-6.1-sol" }],
-    getSession: async (id: string) => sessions.find((s) => s.id === id) ?? { id, name: "App thread", deepLink: "conductor://app", model: "gpt-6.1-sol" },
+    listWorkspaceSessions: async (id: string) => id === "w1" ? sessions : [{ id: `${id}-s`, name: "App thread", deepLink: "conductor://app", model: "gpt-6.2-sol" }],
+    getSession: async (id: string) => sessions.find((s) => s.id === id) ?? { id, name: "App thread", deepLink: "conductor://app", model: "gpt-6.2-sol" },
     createSession: async (input: any) => {
       mutations.push(["createSession", input]);
       const session = { id: `s${sessions.length + 1}`, name: input.name, deepLink: "conductor://session", model: input.model };
