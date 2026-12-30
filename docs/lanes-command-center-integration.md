@@ -53,9 +53,13 @@ The control endpoint must accept revision-bound `lane_hold`, `lane_release`,
 Release binds `expected_hold_control_id`; validate binds that same exact current
 hold plus `expected_run_id` and `merged_sha`. A replaced hold/run/SHA invalidates
 the queued approval. Release, validate, and retire require human approval: the
-`X-Belong-Approval-Channel-Key` and `X-Belong-Approval-Grant` headers from an
-emailed code. A missing or expired grant is refused with 401
-`"A fresh approval code is required"`.
+`X-Belong-Approval-Channel-Key` and `X-Belong-Approval-Grant` headers. The grant
+comes from an emailed code, or, for release and validate (and cutover, rollback
+and archive approval) sent in Telegram by the owner, from
+`POST /api/operator/otp/channel/grant` with the channel key and
+`{"channel", "subject"}`; 409 `{"reason": "code_required"}` means a code is
+needed. A grant issued without a code never retires a lane. A missing or expired
+grant is refused with 401 `"A fresh approval code is required"`.
 Finishing any of these controls must apply the lane-control record and run
 transition in the same transaction as the control status; the worker does not
 pre-apply either half. Hold preserves active attempts and bindings and stores

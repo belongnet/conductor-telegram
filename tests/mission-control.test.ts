@@ -279,7 +279,7 @@ test("the widget fits Telegram's limits, and its script draws, filters and answe
   assert.deepEqual(nodes.get("f")!.children.map((n) => n.innerHTML), ["+ New task", "Workspaces", "Decisions", "Activity"]);
   await settle();
   // A counter asks for its full list.
-  answers["f:r"] = { l: [["w:abc12345", "web", "fable-5-2", now - 600, "Testing"], ["w:def67890", "docs", "gpt-6.1-sol", now - 60]] };
+  answers["f:r"] = { l: [["w:abc12345", "web", "fable-5-2", now - 600, "Testing"], ["w:def67890", "docs", "gpt-6.2-sol", now - 60]] };
   nodes.get("c")!.children[0].onclick!();
   await settle();
   assert.ok(view().some((n) => n.innerHTML === "RUNNING"));
@@ -312,7 +312,7 @@ test("a task starts from the dashboard without a slash command: project, model, 
   const models = f.latest((j) => j.statusOf === homeId).job;
   assert.match(text(models), /Choose a model/);
   assert.match(f.buttons(models)[0].text, /^● claude · fable-5-2/, "the configured default comes first");
-  await f.press(homeId, f.button(models, /codex · gpt-6\.1-sol/));
+  await f.press(homeId, f.button(models, /codex · gpt-6\.2-sol/));
   assert.match(text(f.latest((j) => j.statusOf === homeId).job), /next message/);
   assert.ok(f.commands.mission.wizardPending(GROUP));
   const task = await f.say("Build the pricing page");
@@ -320,11 +320,11 @@ test("a task starts from the dashboard without a slash command: project, model, 
   const action = JSON.parse(f.store.row(`update:${task}:action`)!.payload);
   assert.equal(action.type, "launch");
   assert.equal(action.projectId, "p2");
-  assert.deepEqual(action.provider, { agent: "codex", model: "gpt-6.1-sol", effort: "high" });
+  assert.deepEqual(action.provider, { agent: "codex", model: "gpt-6.2-sol", effort: "high" });
   const created = f.mutations.find(([m]) => m === "createWorkspace")![1] as any;
   assert.equal(created.agent, "codex");
-  assert.equal(created.model, "gpt-6.1-sol");
-  assert.match(text(f.job(`update:${task}:reply:0`)), /Model: codex · gpt-6\.1-sol · high/);
+  assert.equal(created.model, "gpt-6.2-sol");
+  assert.match(text(f.job(`update:${task}:reply:0`)), /Model: codex · gpt-6\.2-sol · high/);
   assert.match(text(f.latest((j) => j.statusOf === homeId).job), /received/);
   // The next message is ordinary again.
   const later = await f.say("Something else entirely");
@@ -339,13 +339,13 @@ test("New agent starts another thread in the same workspace on the chosen model"
   const picker = f.latest((j) => /Choose a model/.test(text(j)));
   assert.ok(!f.buttons(picker.job).some((b) => /claude/.test(b.text)));
   await f.deliver();
-  await f.press(picker.id, f.button(picker.job, /codex · gpt-6-astra/));
+  await f.press(picker.id, f.button(picker.job, /codex · gpt-6\.3-astra/));
   const task = await f.say("Write the tests", { message_thread_id: thread });
   const action = JSON.parse(f.store.row(`update:${task}:thread`)!.payload);
   assert.equal(action.type, "thread");
   assert.equal(action.trackedId, ws);
-  assert.equal(action.provider.model, "gpt-6-astra");
-  assert.ok(f.mutations.some(([m, input]) => m === "createSession" && (input as any).model === "gpt-6-astra" && (input as any).agent === "codex"));
+  assert.equal(action.provider.model, "gpt-6.3-astra");
+  assert.ok(f.mutations.some(([m, input]) => m === "createSession" && (input as any).model === "gpt-6.3-astra" && (input as any).agent === "codex"));
   assert.equal(f.mutations.filter(([m]) => m === "createWorkspace").length, 1, "no second workspace");
 }));
 
@@ -379,7 +379,7 @@ test("Stop all asks first; the confirmation becomes its status, and works once",
 
 test("/cancel ends the current turn only: the workspace and its other agents keep running", () => fixture(async (f) => {
   const ws = await f.launch();
-  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
+  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.2-sol" });
   f.status.set("s1", "working");
   f.status.set("s2", "working");
   const update = await f.say("/cancel", { message_thread_id: f.topic(ws) });
@@ -411,7 +411,7 @@ test("a message queued behind a canceled turn is reported as not run, not left s
 
 test("the Cancel turn button asks which agent when several are working, and cancels only that one", () => fixture(async (f) => {
   const ws = await f.launch();
-  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
+  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.2-sol" });
   f.status.set("s1", "working");
   f.status.set("s2", "working");
   const status = await f.say("/status", { message_thread_id: f.topic(ws) });
@@ -609,7 +609,7 @@ test("sections: a workspace moves from its card, and a new section is created on
 
 test("threads: select, archive with confirmation, and reopen", () => fixture(async (f) => {
   const ws = await f.launch();
-  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol", createdAt: new Date(Date.now() + 1000).toISOString() });
+  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.2-sol", createdAt: new Date(Date.now() + 1000).toISOString() });
   const status = await f.say("/status", { message_thread_id: f.topic(ws) });
   const cardId = `update:${status}:card`;
   await f.deliver();
@@ -936,7 +936,7 @@ test("an inferred change asks first: a section move, and cancelling the one agen
   assert.equal(JSON.parse(f.store.row(`update:${faq}:action`)!.payload).prompt, "Move this to the FAQ section");
   assert.ok(!f.sections.some((s) => s.name === "FAQ"));
   // A reply to one agent's message points at that agent.
-  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.1-sol" });
+  f.sessions.push({ id: "s2", name: "Docs", deepLink: "conductor://s2", model: "gpt-6.2-sol" });
   f.status.set("s1", "working");
   f.status.set("s2", "working");
   linkTelegramMessage(GROUP, "4000", ws, "s2");
@@ -1022,7 +1022,7 @@ test("a restart keeps the dashboard, a guided launch, queued messages, questions
   const homeId = `update:${home}:home`;
   await f.press(homeId, f.button(f.job(homeId), /New task/));
   await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /^site/));
-  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /codex · gpt-6\.1-sol/));
+  await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /codex · gpt-6\.2-sol/));
   // A follow-up arrives and is stored, and the gateway stops before handling it.
   const pending = f.nextUpdate();
   f.store.ingest([{ update_id: pending, message: { message_id: 900, chat: { id: Number(GROUP) }, from: { id: OWNER }, message_thread_id: thread, text: "Also update the changelog" } }]);
@@ -1033,7 +1033,7 @@ test("a restart keeps the dashboard, a guided launch, queued messages, questions
   // The guided launch is still waiting for its task.
   assert.ok(f.commands.mission.wizardPending(GROUP));
   const task = await f.say("Build the pricing page");
-  assert.deepEqual(JSON.parse(f.store.row(`update:${task}:action`)!.payload).provider, { agent: "codex", model: "gpt-6.1-sol", effort: "high" });
+  assert.deepEqual(JSON.parse(f.store.row(`update:${task}:action`)!.payload).provider, { agent: "codex", model: "gpt-6.2-sol", effort: "high" });
   // The dashboard's buttons work, and it still refreshes itself.
   await f.press(homeId, f.button(f.job(homeId), /^← Home$|^↻$/));
   await f.press(homeId, f.button(f.latest((j) => j.statusOf === homeId).job, /^Answer · /));

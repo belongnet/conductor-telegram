@@ -16,7 +16,7 @@ import { repositoryRemoteIdentity } from "../lanes/repository-identity.js";
 import type { ConductorApiProject } from "../integrations/conductor-api.js";
 import type { RepoTopic, Workspace } from "../types/index.js";
 import type { LaneStateStore } from "../lanes/state-store.js";
-import { approvalMessageFrom, isRelayed, isWithheldApprovalMessage, laneApprovals, takeWithheldApprovalText, type ApprovalChat } from "../bot/lane-approvals.js";
+import { approvalMessageFrom, isRelayed, isWithheldApprovalMessage, laneApprovals, sentAt, takeWithheldApprovalText, type ApprovalChat } from "../bot/lane-approvals.js";
 import { MissionControl, type MissionContext, type Wizard } from "./mission.js";
 import { helpText } from "./registry.js";
 import { detectIntent } from "./intents.js";
@@ -650,6 +650,7 @@ export class CloudCommands {
       chatId,
       userId: from?.id === undefined ? undefined : String(from.id),
       relayed: isRelayed(msg),
+      sentAt: sentAt(msg),
       reachPrivately: async (userId: string) => {
         await this.telegram("sendChatAction", { chat_id: userId, action: "typing" });
       },

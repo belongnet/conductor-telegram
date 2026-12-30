@@ -2,6 +2,12 @@
 
 All notable changes to conductor-telegram are documented here.
 
+## [1.0.1] - 2026-12-28
+
+### Changed
+- **Approve lane controls from the owner's Telegram message.** `/lanes cutover`, `rollback`, `archive-approval`, `release` and `validate` no longer ask for an emailed code when Command Center gives a grant for the owner's own message. Only the owner can send them, from the owner chat. The command line still asks for a code, and so does Telegram when Command Center wants one or does not offer the grant yet.
+- **Newest models in the recovery order.** The default order is now Claude `fable-5-2`, Codex `gpt-6.3-astra`, Claude `opus-5-6-1m`, Codex `gpt-6.2-sol`, then Cursor `grok-4.7`. Lane manifests accept the new names and keep the earlier ones, so a stored manifest stays valid.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

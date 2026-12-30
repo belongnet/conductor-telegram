@@ -23,11 +23,11 @@ import type { Workspace } from "../types/index.js";
 
 export interface Provider { agent: "claude" | "codex" | "cursor"; model: string; effort: string; fastMode?: boolean }
 export const DEFAULT_PROVIDERS: Provider[] = [
-  // Newest model of each family only (Fable 5.2, Opus 5.5, GPT-6.1 Sol).
+  // Newest model of each family only (Fable 5.2, GPT-6.3 Astra, Opus 5.6, GPT-6.2 Sol).
   { agent: "claude", model: "fable-5-2", effort: "high" },
-  { agent: "codex", model: "gpt-6-astra", effort: "high" },
-  { agent: "claude", model: "opus-5-5-1m", effort: "high" },
-  { agent: "codex", model: "gpt-6.1-sol", effort: "high" },
+  { agent: "codex", model: "gpt-6.3-astra", effort: "high" },
+  { agent: "claude", model: "opus-5-6-1m", effort: "high" },
+  { agent: "codex", model: "gpt-6.2-sol", effort: "high" },
   { agent: "cursor", model: "grok-4.7", effort: "high" },
 ];
 

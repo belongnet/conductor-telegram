@@ -170,10 +170,14 @@ test("Manifest v2 rejects runtime bindings, unknown/swapped models, cap drift, a
   );
 });
 
-test("Manifest v2 accepts the newest Fable, Opus and Sol models", () => {
+test("Manifest v2 accepts the newest models and keeps the earlier names", () => {
   const base = validManifest("L1.md", "a".repeat(64));
   for (const [provider, model] of [
     ["claude", "fable-5-2"],
+    ["claude", "opus-5-6-1m"],
+    ["codex", "gpt-6.2-sol"],
+    ["codex", "gpt-6.3-astra"],
+    // A stored manifest revision may still name these.
     ["claude", "opus-5-5-1m"],
     ["codex", "gpt-6.1-sol"],
   ] as const) {

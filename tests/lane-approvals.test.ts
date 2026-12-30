@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   APPROVAL_TEXT,
   LaneApprovals,
+  MAX_COMMAND_AGE_MS,
   claimedForApproval,
   MAX_WAITING_CONTROLS,
   approvalMessageFrom,
@@ -53,11 +54,18 @@ function harness(envOverrides: Record<string, string | undefined> = {}) {
   const cc = {
     sends: [] as Array<{ body: Record<string, unknown>; headers: Headers }>,
     verifies: [] as Array<Record<string, unknown>>,
+    grants: [] as Array<{ body: Record<string, unknown>; headers: Headers }>,
     sendResponses: [] as Response[],
     verifyResponses: [] as Response[],
+    /** How a request for a grant without a code is answered; by default this server wants a code. */
+    grantResponse: undefined as ((body: Record<string, unknown>) => Response) | undefined,
   };
   const fetchImpl = (async (url: string | URL | Request, init: RequestInit = {}) => {
     const body = typeof init.body === "string" ? JSON.parse(init.body) : {};
+    if (String(url).endsWith("/api/operator/otp/channel/grant") && init.method === "POST") {
+      cc.grants.push({ body, headers: new Headers(init.headers) });
+      return cc.grantResponse?.(body) ?? json({ detail: "An emailed code is required", reason: "code_required" }, 409);
+    }
     if (String(url).endsWith("/api/operator/otp/channel/send")) {
       cc.sends.push({ body, headers: new Headers(init.headers) });
       return cc.sendResponses.shift() ?? json({ challenge_id: `ch_${cc.sends.length}`, expires_in: 600, email_hint: "j***@belong.net" });
@@ -598,8 +606,6 @@ test("a refused control is reported in fixed words, never Command Center's own",
   for (const [error, wording] of [
     [new LaneStateStoreError(`Command Center lane request rejected: ${noisy}`, 409, { detail: noisy }), "it conflicts with the current lane state; check /lanes"],
     [new LaneStateStoreError("rejected", 400, { detail: noisy }), "Command Center found the request invalid"],
-    [new LaneStateStoreError("rejected", 503, { detail: noisy }), "Command Center is unavailable; try again shortly"],
-    [new LaneStateStoreError("Command Center lane request failed closed: fetch failed"), "Command Center did not answer; try again"],
     [new LaneStateStoreError("redirect", 307), "Command Center refused it (HTTP 307)"],
   ] as const) {
     const cutover = control();
@@ -987,7 +993,7 @@ test("the cloud gateway never writes an approval code to its database", async ()
       }) as unknown as LaneStateStore;
     const handle = () => processQueue(store, ["update"], (row) => commands.handle(row));
 
-    store.ingest([{ update_id: 1, message: { message_id: 10, chat: { id: 9, type: "private" }, from: { id: 9 }, date: 1, text: "/lanes cutover growth-v2-abc" } }]);
+    store.ingest([{ update_id: 1, message: { message_id: 10, chat: { id: 9, type: "private" }, from: { id: 9 }, date: Math.floor(h.now() / 1000), text: "/lanes cutover growth-v2-abc" } }]);
     await handle();
     assert.equal(h.cc.sends.length, 1);
     const prompt = calls.find((call) => call.method === "sendMessage")!;
@@ -1090,7 +1096,7 @@ test("the cloud gateway prompts a group owner privately and reads codes only the
       (store.db.prepare(`SELECT payload FROM gateway_queue WHERE id LIKE ? ORDER BY id`).all(rows) as Array<{ payload: string }>)
         .map((row) => JSON.parse(row.payload).payload);
 
-    store.ingest([{ update_id: 1, message: { message_id: 10, chat: group, from: { id: 9 }, date: 1, text: "/lanes rollback" } }]);
+    store.ingest([{ update_id: 1, message: { message_id: 10, chat: group, from: { id: 9 }, date: Math.floor(h.now() / 1000), text: "/lanes rollback" } }]);
     await handle();
     assert.deepEqual(calls.slice(0, 2).map((call) => [call.method, call.payload.chat_id]), [["sendChatAction", "9"], ["sendMessage", "9"]]);
     assert.equal(calls[1].payload.text, PROMPT);
@@ -1124,7 +1130,7 @@ test("the cloud gateway prompts a group owner privately and reads codes only the
 
     // A command typed as the reply to the prompt, even with approvals open, is the flow's: stored without its text,
     // removed, and never run from the private chat.
-    store.ingest([{ update_id: 5, message: { message_id: 15, chat: direct, from: { id: 9 }, date: 4, text: "/lanes cutover growth-v2-abc",
+    store.ingest([{ update_id: 5, message: { message_id: 15, chat: direct, from: { id: 9 }, date: Math.floor(h.now() / 1000), text: "/lanes cutover growth-v2-abc",
       entities: [{ type: "bot_command", offset: 0, length: 6 }], reply_to_message: { message_id: 77, from: { id: BOT, is_bot: true }, text: PROMPT } } }]);
     assert.doesNotMatch(store.row("update:5")!.payload, /cutover/);
     await handle();
@@ -1136,7 +1142,7 @@ test("the cloud gateway prompts a group owner privately and reads codes only the
     h.advance(31 * 60_000);
     unreachable = true;
     const sends = h.cc.sends.length;
-    store.ingest([{ update_id: 6, message: { message_id: 14, chat: group, from: { id: 9 }, date: 4, text: "/lanes rollback" } }]);
+    store.ingest([{ update_id: 6, message: { message_id: 14, chat: group, from: { id: 9 }, date: Math.floor(h.now() / 1000), text: "/lanes rollback" } }]);
     await handle();
     assert.equal(text("update:6:approval:%")[0].text, APPROVAL_TEXT.openPrivateChat);
     assert.equal(h.cc.sends.length, sends);
@@ -1229,5 +1235,215 @@ test("the Telegram bot prompts a group owner privately", async () => {
     ]);
   } finally {
     setLaneApprovals(undefined);
+  }
+});
+
+/** A Command Center that gives the grant for the message itself, naming whoever was asked about. */
+function givesGrants(h: ReturnType<typeof harness>, answer: Record<string, unknown> = {}) {
+  h.cc.grantResponse = (body) =>
+    json({
+      grant: GRANT,
+      expires_in: 600,
+      expires_at: new Date(h.now() + 600_000).toISOString(),
+      channel: "conductor-lanes",
+      subject: body.subject,
+      ...answer,
+    });
+}
+
+test("the owner's own message applies a control when Command Center needs no code", async () => {
+  const h = harness();
+  givesGrants(h);
+  const owner = chat();
+  const first = control();
+  await h.approvals.submit(owner, first);
+  assert.deepEqual(first.submissions, [{ channelKey: KEY, grant: GRANT }]);
+  assert.deepEqual(owner.replies, ["Lane control queued: cutover growth-v2-abc. The lease holder will apply it."]);
+  assert.deepEqual(h.cc.grants[0].body, { channel: "conductor-lanes", subject: `telegram:${OWNER}` });
+  assert.equal(h.cc.grants[0].headers.get("x-belong-approval-channel-key"), KEY);
+  assert.equal(h.cc.sends.length, 0);
+  assert.deepEqual(owner.prompts, []);
+
+  // The grant is not kept: with codes switched back on, the next control asks for one.
+  h.cc.grantResponse = undefined;
+  const second = control("rollback");
+  await h.approvals.submit(owner, second);
+  assert.equal(second.submissions.length, 0);
+  assert.equal(h.cc.grants.length, 2);
+  assert.equal(h.cc.sends.length, 1);
+});
+
+test("nothing but the owner's own message from the owner chat asks for a grant", async () => {
+  const h = harness();
+  givesGrants(h);
+  for (const other of [chat({ userId: "1111111111" }), chat({ relayed: true }), chat({ userId: undefined }), chat({ chatId: "-1001" })]) {
+    const sent = control();
+    await h.approvals.submit(other, sent);
+    assert.equal(sent.submissions.length, 0);
+  }
+  assert.equal(h.cc.grants.length, 0);
+  assert.equal(h.cc.sends.length, 0);
+});
+
+test("with a Command Center that has no such route, the emailed code still works", async () => {
+  for (const [status, detail] of [[401, FRESH_APPROVAL_REQUIRED], [404, "Not Found"], [405, "Method Not Allowed"]] as const) {
+    const h = harness();
+    h.cc.grantResponse = () => json({ detail }, status);
+    const owner = chat();
+    const waiting = control();
+    await h.approvals.submit(owner, waiting);
+    assert.equal(h.cc.sends.length, 1, `${status}`);
+    assert.equal(owner.prompts.length, 1);
+    assert.equal(waiting.submissions.length, 0);
+  }
+});
+
+test("a refused key or an unusable answer applies nothing and emails no code", async () => {
+  const answers: Array<[(h: ReturnType<typeof harness>) => void, string]> = [
+    [(h) => { h.cc.grantResponse = () => json({ detail: "Approval channel authentication required" }, 401); }, APPROVAL_TEXT.keyRefused],
+    [(h) => { h.cc.grantResponse = () => json({}, 503); }, APPROVAL_TEXT.notAsked],
+    [(h) => { h.cc.grantResponse = () => json({ reason: "something else" }, 409); }, APPROVAL_TEXT.notAsked],
+    [(h) => givesGrants(h, { subject: "telegram:1111111111" }), APPROVAL_TEXT.notAsked],
+    [(h) => givesGrants(h, { channel: "another-channel" }), APPROVAL_TEXT.notAsked],
+  ];
+  for (const [arrange, said] of answers) {
+    const h = harness();
+    arrange(h);
+    const owner = chat();
+    const sent = control();
+    await h.approvals.submit(owner, sent);
+    assert.deepEqual(owner.replies, [said]);
+    assert.equal(sent.submissions.length, 0);
+    assert.equal(h.cc.sends.length, 0);
+  }
+});
+
+test("a grant the control route refuses falls back to the emailed code, once", async () => {
+  const h = harness();
+  givesGrants(h);
+  const owner = chat();
+  const refused = control();
+  refused.failNext(fresh());
+  await h.approvals.submit(owner, refused);
+  assert.equal(h.cc.grants.length, 1);
+  assert.equal(h.cc.sends.length, 1);
+  assert.equal(owner.prompts.length, 1);
+});
+
+test("/lanes cutover, rollback, archive-approval, release and validate run from the owner's message alone", async () => {
+  const h = harness();
+  givesGrants(h);
+  setLaneApprovals(h.approvals);
+  const revision = "growth-v2-abc";
+  const created: Array<{ kind: string; approval?: LaneHumanApproval }> = [];
+  const store = {
+    snapshot: async () => ({
+      controller: { active_revision_id: revision },
+      manifest: { revision_id: revision, manifest_json: { lanes: [{ id: "L1" }] } },
+      lane_controls: [
+        { manifest_revision_id: revision, lane_id: "L1", state: "held", control_id: "control-hold", run_id: "run-L1-1", merged_sha: "a".repeat(40) },
+      ],
+      runs: [{ workspace_id: "ws-1", legacy_verified: false, workspace_name: "untagged", lane_id: "L1", run_id: "run-L1-1" }],
+    }),
+    createControl: async (request: { kind: string; approval?: LaneHumanApproval }) => {
+      created.push(request);
+      return { kind: request.kind, lane_id: null };
+    },
+    close: async () => undefined,
+  } as unknown as LaneStateStore;
+  try {
+    let messageId = 20;
+    for (const arg of [`cutover ${revision}`, "rollback", "archive-approval batch", "release L1", "validate L1"]) {
+      const ctx = {
+        message: { message_id: ++messageId, text: `/lanes ${arg}` },
+        chat: { id: Number(OWNER) },
+        from: { id: Number(OWNER) },
+        reply: async () => ({}),
+        telegram: {},
+      };
+      await handleDurableLanes(ctx as never, arg, { openStore: async () => store });
+    }
+  } finally {
+    setLaneApprovals(undefined);
+  }
+  assert.deepEqual(created.map((request) => request.kind), ["cutover", "rollback", "archive_approval", "lane_release", "lane_validate"]);
+  assert.ok(created.every((request) => request.approval?.grant === GRANT));
+  assert.equal(h.cc.sends.length, 0);
+});
+
+test("without the channel key, each gated /lanes control answers one sentence and nothing is asked or applied", async () => {
+  const h = harness({ BELONG_APPROVAL_CHANNEL_KEY: undefined });
+  setLaneApprovals(h.approvals);
+  const revision = "growth-v2-abc";
+  const created: unknown[] = [];
+  const replies: string[] = [];
+  const store = {
+    snapshot: async () => ({
+      controller: { active_revision_id: revision },
+      manifest: { revision_id: revision, manifest_json: { lanes: [{ id: "L1" }] } },
+      lane_controls: [
+        { manifest_revision_id: revision, lane_id: "L1", state: "held", control_id: "control-hold", run_id: "run-L1-1", merged_sha: "a".repeat(40) },
+      ],
+      runs: [{ workspace_id: "ws-1", legacy_verified: false, workspace_name: "untagged", lane_id: "L1", run_id: "run-L1-1" }],
+    }),
+    createControl: async (request: unknown) => {
+      created.push(request);
+      return { kind: "cutover", lane_id: null };
+    },
+    close: async () => undefined,
+  } as unknown as LaneStateStore;
+  try {
+    let messageId = 60;
+    for (const arg of [`cutover ${revision}`, "rollback", "archive-approval batch", "release L1", "validate L1"]) {
+      const ctx = {
+        message: { message_id: ++messageId, text: `/lanes ${arg}` },
+        chat: { id: Number(OWNER) },
+        from: { id: Number(OWNER) },
+        reply: async (text: string) => {
+          replies.push(text);
+          return {};
+        },
+        telegram: {},
+      };
+      await handleDurableLanes(ctx as never, arg, { openStore: async () => store });
+    }
+  } finally {
+    setLaneApprovals(undefined);
+  }
+  const notSetUp = APPROVAL_TEXT.notSetUp("set BELONG_APPROVAL_CHANNEL_KEY and COMMAND_CENTER_API_BASE_URL");
+  assert.deepEqual(replies, Array(5).fill(notSetUp));
+  assert.deepEqual(created, []);
+  assert.deepEqual([h.cc.grants.length, h.cc.sends.length, h.cc.verifies.length], [0, 0, 0]);
+});
+
+test("a command held back by downtime is not applied without a code; it is sent again", async () => {
+  const h = harness();
+  givesGrants(h);
+  const late = chat({ sentAt: h.now() - MAX_COMMAND_AGE_MS - 1 });
+  const stale = control("rollback");
+  await h.approvals.submit(late, stale);
+  assert.deepEqual(late.replies, [APPROVAL_TEXT.tooOld]);
+  assert.equal(stale.submissions.length, 0);
+  assert.equal(h.cc.grants.length, 0);
+  assert.equal(h.cc.sends.length, 0);
+
+  const recent = control("rollback");
+  await h.approvals.submit(chat({ sentAt: h.now() - MAX_COMMAND_AGE_MS }), recent);
+  assert.equal(recent.submissions.length, 1);
+});
+
+test("an answer that never arrived does not claim the control was not applied", async () => {
+  const h = harness();
+  givesGrants(h);
+  for (const error of [
+    new LaneStateStoreError("Command Center lane request failed closed: fetch failed"),
+    new LaneStateStoreError("rejected", 503),
+    new Error("socket hang up"),
+  ]) {
+    const owner = chat();
+    const cutover = control();
+    cutover.failNext(error);
+    await h.approvals.submit(owner, cutover);
+    assert.deepEqual(owner.replies, [APPROVAL_TEXT.controlUnknown("cutover growth-v2-abc")]);
   }
 });

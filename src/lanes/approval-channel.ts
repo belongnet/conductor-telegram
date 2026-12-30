@@ -1,13 +1,14 @@
 /**
- * Command Center's emailed-code approval channel: the standardized Belong OTP
- * flow for approvers outside the browser. The channel key only lets this
- * service ask for a code and relay the one the owner types back; the grant that
- * comes back is the human proof, for a short window. Codes and grants live in
- * this process's memory only. They never reach a log, an error message or disk.
+ * Command Center's approval channel for approvers outside the browser. The
+ * channel key lets this service ask for the grant the owner's own Telegram
+ * message earns, or else ask for an emailed code and relay the one the owner
+ * types back (the standardized Belong OTP flow). The grant that comes back is
+ * the human proof, for a short window. Codes and grants live in this process's
+ * memory only. They never reach a log, an error message or disk.
  */
 /**
  * Human proof for a human-gated control: the approval channel key plus a live
- * grant from an emailed code. Held in memory only; never logged or persisted.
+ * grant. Held in memory only; never logged or persisted.
  */
 export type LaneHumanApproval = {
   channelKey: string;
@@ -40,6 +41,8 @@ const GRANT_MARGIN_MS = 10_000;
 const MAX_GRANT_MS = 30 * 60_000;
 const GRANT_SKEW_MS = 60_000;
 const UNKNOWN_MAILBOX = "the approval mailbox";
+/** Command Center's 401 detail when it refuses the channel key itself. */
+const CHANNEL_KEY_REFUSED = "Approval channel authentication required";
 
 /** Command Center keys this one must never equal. */
 const DISTINCT_FROM = [
@@ -202,12 +205,42 @@ export class ApprovalChannelClient {
       code,
     });
     if (response.status !== 200) throw refusal(response, true);
+    this.#grant = this.issuedGrant(response);
+    return { expiresAt: this.#grant.expiresAt };
+  }
+
+  /**
+   * The grant Command Center gives for the approver's own Telegram message,
+   * without a code. Null when it wants a code instead: codes switched back on,
+   * an approver it takes no such message from, or a server without this route.
+   * The grant is not kept, so switching codes back on reaches the next control.
+   */
+  async codeFreeApproval(): Promise<LaneHumanApproval | null> {
+    const response = await this.call("POST", "/api/operator/otp/channel/grant", {
+      channel: this.channel,
+      subject: this.subject,
+    });
+    if (response.status === 200) {
+      return { channelKey: this.#channelKey, grant: this.issuedGrant(response).value };
+    }
+    const body = record(response.body);
+    if (response.status === 401 && body?.detail === CHANNEL_KEY_REFUSED) {
+      throw new ApprovalUnavailableError(response.status);
+    }
+    // An older server answers for a route it does not have, with its own sign-in check or a plain refusal.
+    if (response.status === 401 || response.status === 404 || response.status === 405) return null;
+    if (response.status === 409 && body?.reason === "code_required") return null;
+    throw new ApprovalUnavailableError(response.status);
+  }
+
+  /** The grant in a 200 answer, refused unless it names this channel and this approver. */
+  private issuedGrant(response: ChannelResponse): { value: string; expiresAt: number } {
     const body = record(response.body);
     const grant = body?.grant;
     if (typeof grant !== "string" || !GRANT_PATTERN.test(grant)) {
       throw new ApprovalUnavailableError(response.status);
     }
-    // A grant must name this channel and this approver: one issued to anyone else is not this approver's proof.
+    // A grant issued to anyone else is not this approver's proof.
     if (body?.channel !== this.channel || body?.subject !== this.subject) {
       throw new ApprovalUnavailableError(response.status);
     }
@@ -222,8 +255,7 @@ export class ApprovalChannelClient {
       now + MAX_GRANT_MS + GRANT_SKEW_MS
     );
     if (expiresAt <= now) throw new ApprovalUnavailableError(response.status);
-    this.#grant = { value: grant, expiresAt };
-    return { expiresAt };
+    return { value: grant, expiresAt };
   }
 
   /** The human proof for a control while the grant is live; null otherwise. */
